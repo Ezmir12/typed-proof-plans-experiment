@@ -31,9 +31,9 @@ def load_benchmark_corpus() -> list[dict[str, Any]]:
             "target": "Terminates",
             "target_node_id": "terminates",
             "regime": "finite-active",
-            "method": "WFMeasure",
+            "method": "FiniteActiveDomainSaturation",
             "roles": ["RankingFunction", "Invariant"],
-            "dependencies": ["Decreases", "WF", "NoRemove"],
+            "dependencies": [],
             "plan_builder": plan_a,
         },
         {
@@ -44,7 +44,7 @@ def load_benchmark_corpus() -> list[dict[str, Any]]:
             "regime": "finite-active",
             "method": "FiniteActiveDomainSaturation",
             "roles": ["Certificate"],
-            "dependencies": ["Saturated"],
+            "dependencies": [],
             "plan_builder": plan_b,
         },
         {

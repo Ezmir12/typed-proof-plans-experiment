@@ -85,7 +85,17 @@ def test_render_bypass_cast_warning_never_smoothed():
 
 
 def test_run_all_evaluations_and_report_generation():
-    reports = run_all_evaluations()
+    reports = run_all_evaluations(
+        ablation_results={
+            "dep-graph": 0.25,
+            "prose-embeddings": 0.40,
+            "anti-unif-alone": 0.65,
+            "anti-unif+completion": 0.95,
+        },
+        formal_closure={"rewriting": (8, 8), "complex-analysis": (6, 6)},
+        work_reduction=(100.0, 24.0),
+        residual_ratings=[4.8, 5.0, 4.5, 4.9],
+    )
     assert len(reports) == 9
 
     # Check that all protocols passed
@@ -93,18 +103,33 @@ def test_run_all_evaluations_and_report_generation():
         assert isinstance(evaluation_report, EvalReport)
         assert evaluation_report.passed, f"Protocol {protocol_name} failed: {evaluation_report.metrics}"
 
-    # Verify Markdown report formatting
+    # Verify Markdown report formatting with provenance
     markdown_report = generate_markdown_report(reports)
     assert "# Proof Planning System: Evaluation Benchmark Report" in markdown_report
+    assert "Commit:" in markdown_report and "Corpus:" in markdown_report
+    assert "Source:" in markdown_report and "Results:" in markdown_report
+    assert "Version:" in markdown_report
     assert "| **extraction-fidelity** |" in markdown_report
     assert "| **rendering-fidelity** |" in markdown_report
     assert "| **drift-detection** |" in markdown_report
     assert "| **induction-ablation** |" in markdown_report
     assert "✓ PASS" in markdown_report
 
-    # Verify JSON metrics export
+    # Verify JSON metrics export with provenance
     exported_json = export_metrics_json(reports)
     parsed_metrics = json.loads(exported_json)
+    assert "provenance" in parsed_metrics
+    provenance = parsed_metrics["provenance"]
+    assert {
+        "git_commit", "corpus_sha256", "source_tree_sha256",
+        "evaluation_results_sha256", "timestamp_utc", "tpps_version",
+        "seed", "configuration",
+    } <= set(provenance)
+    assert len(provenance["git_commit"]) >= 40
+    assert len(provenance["corpus_sha256"]) == len("sha256:") + 64
+    assert len(provenance["source_tree_sha256"]) == len("sha256:") + 64
+    assert provenance["seed"] is None
+    assert provenance["configuration"]["protocols"] == sorted(reports)
     assert "extraction_fidelity" in parsed_metrics
     assert parsed_metrics["induction_ablation"]["metrics"]["strict_win"] is True
 

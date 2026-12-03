@@ -122,23 +122,26 @@ def render(plan: Plan, target: str, requirement: Evidence,
             lines.append(f"It remains to show that {node_id}{regime}{evidence_tag}.")
             continue
 
-        # Schema-driven discourse templates
-        if producers:
-            primary_producer = producers[0]
-            schema_identifier = primary_producer.schema_ref
+        # Schema-driven or transform-driven discourse templates
+        incoming_transforms = [tr for tr in plan.transforms if tr.target == node_id]
+        schema_identifier = ""
+        if incoming_transforms:
+            schema_identifier = incoming_transforms[0].kind
+        elif producers:
+            schema_identifier = producers[0].schema_ref
 
-            if schema_identifier == "Contradiction":
-                lines.append(f"Suppose, for contradiction, that {head}{regime} fails.")
-                continue
-            if schema_identifier == "AuxiliaryFunction":
-                lines.append(f"Consider the auxiliary function for {head}{regime}; since this holds, it provides the required bound.")
-                continue
-            if schema_identifier == "Decomposition":
-                lines.append(f"We treat the cases for {head}{regime} separately; combining the bounds completes the step.")
-                continue
-            if schema_identifier == "FixPoint":
-                lines.append(f"Fix an arbitrary parameter for {head}{regime}.")
-                continue
+        if schema_identifier == "Contradiction":
+            lines.append(f"Suppose, for contradiction, that {head}{regime} fails.")
+            continue
+        if schema_identifier == "AuxiliaryFunction":
+            lines.append(f"Consider the auxiliary function for {head}{regime}; since this holds, it provides the required bound.")
+            continue
+        if schema_identifier == "Decomposition":
+            lines.append(f"We treat the cases for {head}{regime} separately; combining the bounds completes the step.")
+            continue
+        if schema_identifier == "FixPoint":
+            lines.append(f"Fix an arbitrary parameter for {head}{regime}.")
+            continue
 
         if register is Register.ANNOTATED:
             formatted_tag = _evidence_tag(node.evidence, requirement)
