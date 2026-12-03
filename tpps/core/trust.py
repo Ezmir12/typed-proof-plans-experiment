@@ -33,18 +33,10 @@ def can_promote(
     if current is TrustStatus.KERNEL_VERIFIED:
         return False
 
-    if decision.status is TrustStatus.REVIEWED:
-        refs = {ref.strip() for ref in decision.reviewer_refs if ref.strip()}
-        return (
-            current is TrustStatus.CANDIDATE
-            and len(refs) >= 2
-        )
-    if decision.status is TrustStatus.KERNEL_VERIFIED:
-        return (
-            current in (TrustStatus.CANDIDATE, TrustStatus.REVIEWED)
-            and bool(decision.artifact_ref.strip())
-        )
-    return False
+    return (
+        decision.status is TrustStatus.FIXTURE
+        and current is TrustStatus.CANDIDATE
+    )
 
 
 def reject_model_authority(payload: object) -> None:

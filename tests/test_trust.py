@@ -17,7 +17,7 @@ def _schema() -> MethodSchema:
     )
 
 
-def test_promotion_policy_requires_explicit_review_or_artifact():
+def test_promotion_policy_only_allows_explicit_fixture_status():
     reviewed = TrustDecision(
         TrustStatus.REVIEWED,
         "two independent reviews",
@@ -28,8 +28,11 @@ def test_promotion_policy_requires_explicit_review_or_artifact():
         "kernel artifact replayed",
         artifact_ref="lean://artifact/1",
     )
-    assert can_promote(TrustStatus.CANDIDATE, reviewed, model_originated=False)
-    assert can_promote(TrustStatus.REVIEWED, kernel, model_originated=False)
+    fixture = TrustDecision(
+        TrustStatus.FIXTURE, "isolated test fixture")
+    assert can_promote(TrustStatus.CANDIDATE, fixture, model_originated=False)
+    assert not can_promote(TrustStatus.CANDIDATE, reviewed, model_originated=False)
+    assert not can_promote(TrustStatus.REVIEWED, kernel, model_originated=False)
     assert not can_promote(TrustStatus.CANDIDATE, reviewed, model_originated=True)
     assert not can_promote(
         TrustStatus.CANDIDATE,
@@ -44,26 +47,34 @@ def test_model_authority_payload_is_rejected():
     reject_model_authority({"confidence": 0.99})
 
 
-def test_registry_accepts_explicit_decision_and_preserves_compatibility():
+def test_registry_rejects_unverified_reviewers_and_artifact_references():
     reg = SchemaRegistry()
     reg.register(_schema())
-    reg.promote(
-        "trust-test",
-        decision=TrustDecision(
-            TrustStatus.REVIEWED,
-            "reviewed by two people",
-            reviewer_refs=("a", "b"),
-        ),
-    )
-    assert reg.schemas["trust-test"].trust.status is TrustStatus.REVIEWED
+    with pytest.raises(ValueError, match="verified review records"):
+        reg.promote(
+            "trust-test",
+            decision=TrustDecision(
+                TrustStatus.REVIEWED,
+                "reviewed by two people",
+                reviewer_refs=("a", "b"),
+            ),
+        )
+    with pytest.raises(ValueError, match="independent replay adapter"):
+        reg.promote(
+            "trust-test",
+            decision=TrustDecision(
+                TrustStatus.KERNEL_VERIFIED,
+                "replayed artifact",
+                artifact_ref="lean://artifact/2",
+            ),
+        )
+    assert reg.schemas["trust-test"].trust.status is TrustStatus.CANDIDATE
     assert not reg.usable_in_committed("trust-test")
+
+    reg.allow_fixture_schemas = True
     reg.promote(
         "trust-test",
-        decision=TrustDecision(
-            TrustStatus.KERNEL_VERIFIED,
-            "replayed artifact",
-            artifact_ref="lean://artifact/2",
-        ),
+        decision=TrustDecision(TrustStatus.FIXTURE, "isolated test fixture"),
     )
     assert reg.usable_in_committed("trust-test")
 
@@ -93,8 +104,8 @@ def test_review_requires_two_nonempty_distinct_references():
                            model_originated=False)
 
 
-def test_legacy_kernel_promotion_requires_explicit_artifact_decision():
+def test_legacy_kernel_boolean_cannot_promote_trust():
     reg = SchemaRegistry()
     reg.register(_schema())
-    with pytest.raises(ValueError, match="explicit artifact-backed"):
+    with pytest.raises(ValueError, match="independent replay"):
         reg.promote("trust-test", kernel_verified=True)

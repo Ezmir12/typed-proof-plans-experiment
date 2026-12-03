@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from .evidence import (BOTTOM, Evidence, aggregate, conjoin,
                        is_kernel_refuted)
 from .plan import Layer, Plan
-from .schema import SchemaRegistry
+from .schema import SchemaRegistry, TrustStatus
 
 
 @dataclass
@@ -75,7 +75,17 @@ class EvidenceClosure:
                     f"instance {inst.id!r} references unknown schema "
                     f"{inst.schema_ref!r}")
                 continue
-            parts = [schema.trust.evidence]
+            schema_trusted = self.registry.usable_in_committed(inst.schema_ref)
+            if not schema_trusted:
+                self._diagnostics.append(
+                    f"schema {inst.schema_ref!r} has no verified committed trust")
+                continue
+            schema_evidence = (
+                Evidence()
+                if schema.trust.status is TrustStatus.FIXTURE
+                else schema.trust.evidence
+            )
+            parts = [schema_evidence]
             derivation_support: set[str] = {node_id}
             poisoned = False
             for dependency in inst.premises + inst.obligations:
@@ -164,6 +174,7 @@ class EvidenceClosure:
                 and not any(
                     inst.layer is Layer.COMMITTED
                     and inst.schema_ref in self.registry.schemas
+                    and self.registry.usable_in_committed(inst.schema_ref)
                     for inst in self.plan.producers(node_id)
                 )
                 and not any(tr.target == node_id for tr in self.plan.transforms)

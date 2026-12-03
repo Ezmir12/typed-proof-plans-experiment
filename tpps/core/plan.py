@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from .evidence import BOTTOM, Evidence
 from .stmt import Shape, Stmt
@@ -72,6 +73,8 @@ class Plan:
         self.insts: dict[str, MethodInstance] = {}
         self.transforms: list[TransformRecord] = []
         self.roles: list[Role] = []
+        # Serializable domain data (MM2 rules, active domain, and initial state).
+        self.metadata: dict[str, Any] = {}
 
     # -- construction --
     def add_stmt(self, node: StmtNode) -> StmtNode:

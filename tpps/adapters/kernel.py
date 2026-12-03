@@ -8,7 +8,11 @@ RPC/CLI integration.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Callable
+
+from tpps.core.certificates import CertificateRecord, CertificateStatus
+from tpps.core.evidence import Evidence
 
 ENV_HASH = "mock-env-hash-0000"  # deterministic test environment identifier
 
@@ -18,6 +22,7 @@ class KernelArtifact:
     system: str  # e.g. "lean4+mathlib"
     env_hash: str
     ref: str
+    is_mock: bool = False
 
 
 @dataclass(frozen=True)
@@ -27,49 +32,35 @@ class Certificate:
     version: str = "1"
 
 
-RECHECKERS: dict[str, Callable[[Certificate], bool]] = {}
+_RECHECKERS: dict[str, Callable[[Certificate], bool]] = {}
+RECHECKERS = MappingProxyType(_RECHECKERS)
 
 
-def register_rechecker(procedure: str):
-    def deco(fn: Callable[[Certificate], bool]):
-        RECHECKERS[procedure] = fn
-        return fn
-    return deco
-
-
-@register_rechecker("lpo")
-def _recheck_lpo(cert: Certificate) -> bool:
-    p = cert.payload
-    return bool(p.get("precedence")) and p.get("status") in ("oriented", "equivalent")
-
-
-@register_rechecker("polyinterp")
-def _recheck_polyinterp(cert: Certificate) -> bool:
-    p = cert.payload
-    return bool(p.get("coefficients")) and p.get("decreasing") is True
-
-
-@register_rechecker("domain-calculus")
-def _recheck_domain(cert: Certificate) -> bool:
-    return bool(cert.payload.get("containment_witness"))
-
-
-@register_rechecker("symbolic-regularity")
-def _recheck_regularity(cert: Certificate) -> bool:
-    return "order" in cert.payload
-
-
-@register_rechecker("asymptotics")
-def _recheck_asymptotics(cert: Certificate) -> bool:
-    return bool(cert.payload.get("limit_witness"))
+def has_rechecker(procedure: str) -> bool:
+    return procedure in _RECHECKERS
 
 
 def recheck(cert: Certificate) -> bool:
-    """Independent re-check without re-running the search."""
-    fn = RECHECKERS.get(cert.procedure)
+    """Re-check a certificate only when an exact verifier is registered."""
+    fn = _RECHECKERS.get(cert.procedure)
     if fn is None:
         return False
     return fn(cert)
+
+
+def recheck_certificate_record(record: CertificateRecord) -> bool:
+    """Re-run the registered verifier over a stored certificate payload."""
+    return (
+        isinstance(record, CertificateRecord)
+        and record.status is CertificateStatus.VERIFIED
+        and bool(record.certificate_id.strip())
+        and bool(record.verifier_id.strip())
+        and bool(record.verifier_version.strip())
+        and bool(record.artifact_ref.strip())
+        and isinstance(record.payload, dict)
+        and recheck(Certificate(
+            record.procedure, record.payload, record.verifier_version))
+    )
 
 
 @dataclass
@@ -83,7 +74,8 @@ class KernelInterface:
 
     def check_theorem(self, ref: str) -> tuple[bool, KernelArtifact]:
         ok = self.theorems.get(ref, False)
-        return ok, KernelArtifact("lean4+mathlib", self.env_hash, ref)
+        is_mock = self.env_hash == ENV_HASH or self.env_hash.startswith("mock-")
+        return ok, KernelArtifact("lean4+mathlib", self.env_hash, ref, is_mock=is_mock)
 
     def elaborate(self, schema_id: str, prem_proofs: list[str],
                   obl_proofs: list[str], certs: list[Certificate]) -> str:
@@ -98,26 +90,15 @@ class KernelInterface:
 
 
 def replay_evidence(
-    artifact: KernelArtifact | None = None,
     cert_record: CertificateRecord | None = None,
-    *,
-    recheck_ok: bool = False,
 ) -> Evidence:
-    """Return evidence from an accepted replay or verified certificate.
+    """Return evidence from a verified certificate.
 
-    Procedure-certificate replay produces certified evidence only.
-    Kernel evidence requires a verified kernel artifact.
+    ``KernelArtifact`` is an output reference, not proof that replay ran or
+    succeeded. Kernel evidence remains unavailable until a replay adapter
+    returns independently checked replay evidence.
     """
-    from tpps.core.certificates import CertificateRecord
-    from tpps.core.evidence import Evidence, Formal
-
-    if artifact is not None and recheck_ok:
-        return Evidence(
-            formal=Formal.KERNEL,
-            kernel_system=artifact.system,
-            env_hash=artifact.env_hash,
-        )
-    if cert_record is not None and isinstance(cert_record, CertificateRecord) and cert_record.is_verified:
+    if cert_record is not None and recheck_certificate_record(cert_record):
         return cert_record.to_evidence()
     return Evidence()
 

@@ -8,7 +8,7 @@ from tpps.core.evidence import (BOTTOM, Certified, Empirical, Evidence, Formal, 
                                 is_closed, is_kernel_refuted)
 from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, StmtNode
 from tpps.core.schema import (CondTag, Condition, MethodSchema, SchemaRegistry,
-                              TrustRecord, TrustStatus)
+                              TrustStatus)
 from tpps.core.trust import TrustDecision
 from tpps.core.sorts import Attribute, SortDecl, SortRegistry
 from tpps.core.stmt import (App, CheckKind, Const, Shape, Stmt, Var, alpha_eq, bind,
@@ -156,16 +156,16 @@ def test_registry_rejects_incomplete_and_promotes():
     with pytest.raises(Exception):
         reg.promote("S", kernel_verified=False)  # no bootstrap flag
     assert not reg.usable_in_committed("S")
-    reg.promote(
-        "S",
-        decision=TrustDecision(
-            TrustStatus.REVIEWED,
-            "two independent reviews",
-            reviewer_refs=("reviewer-a", "reviewer-b"),
-        ),
-    )
+    with pytest.raises(Exception, match="verified review records"):
+        reg.promote(
+            "S",
+            decision=TrustDecision(
+                TrustStatus.REVIEWED,
+                "two independent reviews",
+                reviewer_refs=("reviewer-a", "reviewer-b"),
+            ),
+        )
     assert not reg.usable_in_committed("S")
-    assert not reg.schemas["S"].trust.bootstrap_two_independent
 
 
 def test_checker_termination_probe():
@@ -175,7 +175,7 @@ def test_checker_termination_probe():
 
 def test_typecheck_rejects_conflicting_stored_substitution():
     reg = SchemaRegistry()
-    reg.register(MethodSchema(
+    schema = reg.register(MethodSchema(
         id="S",
         premises=[Shape("A", (Var("x"),))],
         conclusion=Shape("B", (Var("x"),)),
@@ -184,8 +184,9 @@ def test_typecheck_rejects_conflicting_stored_substitution():
         elaborator="e",
         soundness_theorem="t",
     ))
-    reg.promote("S", decision=TrustDecision(
-        TrustStatus.REVIEWED, "test review", reviewer_refs=("a", "b")))
+    reg.allow_fixture_schemas = True
+    reg.promote(
+        "S", decision=TrustDecision(TrustStatus.FIXTURE, "typecheck fixture"))
     plan = Plan("substitution")
     plan.add_stmt(StmtNode("a", Stmt(shape=Shape("A", (Const("c"),)))))
     plan.add_stmt(StmtNode("b", Stmt(shape=Shape("B", (Const("c"),)))))
@@ -209,8 +210,10 @@ def test_typecheck_matches_obligations_as_typed_shapes():
     )
     reg = SchemaRegistry()
     reg.register(schema)
-    reg.promote("Obligation", decision=TrustDecision(
-        TrustStatus.REVIEWED, "test review", reviewer_refs=("a", "b")))
+    reg.allow_fixture_schemas = True
+    reg.promote(
+        "Obligation",
+        decision=TrustDecision(TrustStatus.FIXTURE, "typecheck fixture"))
     plan = Plan("obligation")
     plan.add_stmt(StmtNode("a", Stmt(shape=Shape("A", (Const("c"),)))))
     plan.add_stmt(StmtNode("b", Stmt(shape=Shape("B", (Const("c"),)))))
@@ -273,7 +276,7 @@ def test_atoms_roundtrip():
     q = Plan.from_atoms(p.id, p.to_atoms(), shapes)
     assert set(q.stmts) == set(p.stmts) and set(q.insts) == set(p.insts)
     inst = q.insts["e-fads"]
-    assert inst.premises == ["saturated"] and inst.conclusion == "terminates"
+    assert inst.premises == [] and inst.conclusion == "terminates"
     assert inst.obligations == []
 
 
