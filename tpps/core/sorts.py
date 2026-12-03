@@ -40,24 +40,48 @@ class SortDecl:
 
 @dataclass
 class RegimeOrder:
-    """Decidable ⊑ over regimes. subsumes(general, specific)."""
+    """Decidable transitive ⊑ over regimes. subsumes(general, specific)."""
 
     pairs: set[tuple[str, str]] = field(default_factory=set)
 
     def add(self, general: str, specific: str) -> None:
         self.pairs.add((general, specific))
 
-    def subsumes(self, general: str, specific: str) -> bool:
+    def _find_path(self, general: str, specific: str) -> list[str] | None:
         if general == specific:
-            return True
-        return (general, specific) in self.pairs
+            return [general]
+        from collections import deque
+
+        adj: dict[str, list[str]] = {}
+        for g, s in self.pairs:
+            adj.setdefault(g, []).append(s)
+
+        queue: deque[list[str]] = deque([[general]])
+        visited: set[str] = {general}
+        while queue:
+            path = queue.popleft()
+            cur = path[-1]
+            for nxt in adj.get(cur, ()):
+                if nxt == specific:
+                    return path + [nxt]
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(path + [nxt])
+        return None
+
+    def subsumes(self, general: str, specific: str) -> bool:
+        return self._find_path(general, specific) is not None
 
     def explain(self, general: str, specific: str) -> str:
         """Explain a known relationship or explicitly report uncertainty."""
         if general == specific:
             return f"{general!r} subsumes itself"
-        if (general, specific) in self.pairs:
-            return f"{general!r} subsumes {specific!r}"
+        path = self._find_path(general, specific)
+        if path is not None:
+            if len(path) == 2:
+                return f"{general!r} subsumes {specific!r}"
+            chain = " ⊒ ".join(repr(node) for node in path)
+            return f"{general!r} subsumes {specific!r} (transitively: {chain})"
         return f"unknown regime relationship: {general!r} vs {specific!r}"
 
 

@@ -18,6 +18,9 @@ ROLES = ("Bound", "TestPoint", "ExhaustingParameter", "AuxiliaryFunction",
 
 def sort_library() -> SortRegistry:
     reg = SortRegistry()
+    reg.regimes.add("entire", "C")
+    reg.regimes.add("C", "Dbar(0,R)")
+    reg.regimes.add("C", "{|z|>=R}")
     reg.declare(SortDecl("Point", (), (), erasure_target="Complex"))
     reg.declare(SortDecl("Radius", (), (), erasure_target="Real"))
     reg.declare(SortDecl("Bound", (), (), erasure_target="Real"))
@@ -58,6 +61,7 @@ SCHEMA_IDS = ("CauchyEstimate", "CoefficientEstimate", "ZeroDerivativeConstant",
 
 def schema_library() -> SchemaRegistry:
     reg = SchemaRegistry()
+    reg.regimes = sort_library().regimes
     reg.register(_schema("CauchyEstimate", ["Holo", "Bounded"], "Estimate",
                          [(CondTag.C, "domain-calculus")], soundness="Complex.cauchy_estimate"))
     reg.register(_schema("CoefficientEstimate", ["Holo", "Bounded"], "Estimate",

@@ -54,9 +54,13 @@ def test_analogy_lgg_leaves_free_vars_and_scores():
                                      ["s"], "c"))
     al = align_by_schema(a, b)
     assert al.pairs == (("e-a", "e-b"),)
+    with pytest.raises(ValueError, match="differing shape heads"):
+        anti_unify_shapes(Shape("Confluent", (Var("R"),)),
+                          Shape("Terminates", (Var("R"),)))
     lgg, sa, sb = anti_unify_shapes(Shape("Confluent", (Var("R"),)),
-                                    Shape("Terminates", (Var("R"),)))
-    assert lgg.head.startswith("?U") and sa and sb  # never guessed
+                                    Shape("Confluent", (Var("S"),)))
+    assert lgg.head == "Confluent"
+    assert lgg.args[0].name.startswith("?U") and sa and sb
     assert score_alignment(10.0, 3.0, 2.0) == 5.0
 
 
@@ -153,12 +157,12 @@ def test_renderer_never_smooths_casts_obligations_regimes():
 
 
 # --- Kernel ---
-def test_certificates_recheck_without_search():
-    assert recheck(Certificate("lpo", {"precedence": ["f", "g"], "status": "oriented"}))
-    assert recheck(Certificate("polyinterp", {"coefficients": [1], "decreasing": True}))
-    assert recheck(Certificate("domain-calculus", {"containment_witness": "w"}))
-    assert recheck(Certificate("symbolic-regularity", {"order": 1}))
-    assert recheck(Certificate("asymptotics", {"limit_witness": "w"}))
+def test_unimplemented_certificate_verifiers_fail_closed():
+    assert not recheck(Certificate("lpo", {"precedence": ["f", "g"], "status": "oriented"}))
+    assert not recheck(Certificate("polyinterp", {"coefficients": [1], "decreasing": True}))
+    assert not recheck(Certificate("domain-calculus", {"containment_witness": "w"}))
+    assert not recheck(Certificate("symbolic-regularity", {"order": 1}))
+    assert not recheck(Certificate("asymptotics", {"limit_witness": "w"}))
     assert not recheck(Certificate("unknown-proc", {}))
     assert not recheck(Certificate("lpo", {"precedence": []}))
 

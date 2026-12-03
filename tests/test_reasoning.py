@@ -19,10 +19,12 @@ from tpps.reasoning.version_space import SortClashError, VersionSpace
 
 
 def test_mm2_rule_step_consumes_delta_minus_and_adds_delta_plus():
+    # remove_template specifies Delta- independently of matched antecedents_ext.
     rule = MM2Rule(
         id="rewrite-eval",
         antecedents_ext=(Shape("Redex", (Var("x"),)),),
         consequents=(Shape("Val", (Var("x"),)),),
+        remove_template=(Shape("Redex", (Var("x"),)),),
     )
 
     state = frozenset({

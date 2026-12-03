@@ -17,17 +17,21 @@ def test_rewriting_sorts_shapes_roles():
 
 
 def test_mm2_step_semantics():
-    rule = {"antecedents_ext": [{"a"}], "antecedents_grounded": [],
-            "consequents": [{"b"}]}
-
+    # MM2 rules are add-only by default; pass remove_template for explicit Delta- deletion.
     class Atom(str):
         def substitute(self, theta):
             return self
 
     s = frozenset({Atom("a"), Atom("c")})
     assert mm2_step(s, {"antecedents_ext": [Atom("a")],
-                        "antecedents_grounded": [], "consequents": [Atom("b")]}, {}) \
+                        "antecedents_grounded": [],
+                        "consequents": [Atom("b")],
+                        "remove_template": [Atom("a")]}, {}) \
         == frozenset({Atom("c"), Atom("b")})
+    # Add-only default preserves matched antecedents
+    assert mm2_step(s, {"antecedents_ext": [Atom("a")],
+                        "antecedents_grounded": [], "consequents": [Atom("b")]}, {}) \
+        == frozenset({Atom("a"), Atom("b"), Atom("c")})
     # idle: no net change
     assert mm2_step(s, {"antecedents_ext": [Atom("a")],
                         "antecedents_grounded": [], "consequents": [Atom("a")]}, {}) is None
@@ -37,10 +41,10 @@ def test_mm2_step_semantics():
 
 
 def _promote_all(lib):
+    lib.allow_fixture_schemas = True
     for sid in lib.schemas:
         lib.promote(sid, decision=TrustDecision(
-            TrustStatus.KERNEL_VERIFIED, "test artifact",
-            artifact_ref=f"test://{sid}"))
+            TrustStatus.FIXTURE, "domain-test fixture"))
     return lib
 
 
@@ -48,7 +52,10 @@ def test_rewriting_worked_plans_check():
     from tpps.examples import example_registry
     reg = example_registry()
     assert T.check_plan(RW.boolean_confluence_plan(), reg).ok
-    assert T.check_plan(RW.list_confluence_plan(), reg).ok
+    list_report = T.check_plan(RW.list_confluence_plan(), reg)
+    assert not list_report.ok
+    assert all(not report.side_conditions_certified
+               for report in list_report.instances)
     cast = RW.strategy_independence_cast_plan()
     assert not any(i.schema_ref == "Bypass" for i in cast.insts.values())
     assert cast.transforms[-1].kind == "Bypass"
@@ -68,8 +75,8 @@ def test_complex_library_procedures_and_plans():
     assert CA.regularity_zero_order("z**2") is not None
     assert CA.asymptotic_limit(3, 1) is not None
     assert CA.asymptotic_limit(1, 3) is None
-    assert T.check_plan(CA.liouville_plan(), lib).ok
-    assert T.check_plan(CA.schwarz_plan(), lib).ok
+    assert not T.check_plan(CA.liouville_plan(), lib).ok
+    assert not T.check_plan(CA.schwarz_plan(), lib).ok
     strat = CA.circle_exhaustion_strategy()
     assert strat.open_slot == "?EstimateMethod" and "MaxModulus" in strat.known_fillers
     assert CA.auxiliary_division_residual().head == "Holo"
@@ -100,7 +107,9 @@ def test_fta_plan_checks_and_renders():
     from tpps.adapters.render import Register, render
     reg = complex_registry()
     plan = fta_plan()
-    assert T.check_plan(plan, reg).ok
+    report = T.check_plan(plan, reg)
+    assert not report.ok
+    assert not report.instances[0].side_conditions_certified
     text = render(plan, "const-g", Evidence(), Register.ANNOTATED)
     assert "contradiction" in text.lower()
 
