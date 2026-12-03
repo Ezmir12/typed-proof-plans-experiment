@@ -9,7 +9,7 @@ committed state. This adapter never writes to local journals directly.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from tpps.core.plan import Layer, Plan, Provenance
@@ -25,7 +25,11 @@ class CommitGateRejectionError(RuntimeError):
 
 @dataclass(frozen=True)
 class InertOp:
-    """Inert graph operation descriptor matching commit_gate op algebra."""
+    """Legacy internal TPPS inert graph operation descriptor.
+
+    For `persistent-atp` CommitGate-compliant proposals (using `rel/src/dst/edge_id`,
+    proof-scoped IDs, and canonical `GATE_LABELS`), use `plan_to_gate_proposal()`.
+    """
 
     op: str  # "upsert_node" | "set_field" | "add_edge" | "remove_edge"
     payload: dict[str, Any]
@@ -137,6 +141,125 @@ def build_plan_proposal(
 ) -> PlanProposal:
     """Build an inert proposal containing the plan's operations."""
     ops = plan_to_inert_ops(plan)
+    return PlanProposal(
+        proof_id=proof_id,
+        actor=actor,
+        worker_class=worker_class,
+        ops=tuple(ops),
+        base_revision=base_revision,
+        lease_id=lease_id,
+        fencing_token=fencing_token,
+    )
+
+
+def plan_to_gate_proposal(
+    plan: Plan,
+    *,
+    proof_id: str,
+    target_id: str,
+    actor: str = "tpps-worker",
+    worker_class: str = "coordinator",
+    base_revision: int,
+    lease_id: str,
+    fencing_token: int,
+) -> PlanProposal:
+    """Propose typed claims and dependencies without asserting formal replay.
+
+    Enforces `persistent-atp` `GATE_LABELS`, `EDGE_ENDPOINTS`, `<proof_id>/` scoping,
+    valid `WorkerClass`, an explicit target, `base_revision`, and a live write-lease
+    token pair. Obtain the lease for this proof and revision from the gate's store.
+    It does not emit formal-run, formal-state, tactic, or executor-acceptance
+    operations.
+    """
+    if (
+        not isinstance(base_revision, int)
+        or isinstance(base_revision, bool)
+        or base_revision < 0
+    ):
+        raise ValueError("base_revision must be a non-negative integer")
+    if not isinstance(proof_id, str) or not proof_id.strip():
+        raise ValueError("proof_id must be non-empty")
+    if not isinstance(lease_id, str) or not lease_id.strip():
+        raise ValueError("lease_id must be non-empty")
+    if type(fencing_token) is not int or fencing_token <= 0:
+        raise ValueError("fencing_token must be a positive integer")
+    if not isinstance(target_id, str) or not target_id:
+        raise ValueError("target_id must be non-empty")
+    if target_id not in plan.stmts:
+        raise ValueError(f"target statement {target_id!r} is not in the plan")
+    if plan.stmts[target_id].layer is not Layer.COMMITTED:
+        raise ValueError("target_id must identify a committed claim")
+
+    ops: list[dict[str, Any]] = []
+    root_proof_id = f"{proof_id}/proof-root"
+    ops.append({
+        "op": "upsert_node",
+        "label": "Proof",
+        "id": root_proof_id,
+        "fields": {"title": plan.id},
+    })
+
+    # Obligations remain in TPPS until a formal runner actually discharges them.
+    obl_ids = {o for inst in plan.insts.values() for o in inst.obligations}
+    if target_id in obl_ids:
+        raise ValueError("target_id cannot identify an undischarged obligation")
+    included_ids = set(plan.stmts) - obl_ids
+    if "proof-root" in included_ids:
+        raise ValueError("plan node id 'proof-root' conflicts with CommitGate root id")
+    for nid, node in plan.stmts.items():
+        if nid in obl_ids:
+            continue
+        scoped_id = f"{proof_id}/{nid}"
+        statement = repr(node.stmt)
+        provenance = {
+            "source_span": node.provenance.source_span,
+            "extraction_confidence": node.provenance.extraction_confidence,
+            "producing_attempt": node.provenance.producing_attempt,
+        }
+        if node.layer is Layer.SPECULATIVE:
+            ops.append({
+                "op": "upsert_node",
+                "label": "SpeculativeHypothesis",
+                "id": scoped_id,
+                "fields": {"statement": statement, **provenance},
+            })
+        else:
+            ops.append({
+                "op": "upsert_node",
+                "label": "Claim",
+                "id": scoped_id,
+                "fields": {
+                    "statement": statement,
+                    "status": "provisional",
+                    **provenance,
+                },
+            })
+
+    # A dependency edge records plan structure; it does not assert a proof step.
+    for inst in plan.insts.values():
+        concl_id = f"{proof_id}/{inst.conclusion}"
+        for prem_id in inst.premises:
+            if (prem_id in included_ids and inst.conclusion in included_ids
+                    and plan.stmts[prem_id].layer is Layer.COMMITTED
+                    and plan.stmts[inst.conclusion].layer is Layer.COMMITTED):
+                ops.append({
+                    "op": "add_edge",
+                    "rel": "DEPENDS_ON",
+                    "src": concl_id,
+                    "dst": f"{proof_id}/{prem_id}",
+                    "edge_id": f"{proof_id}/dep-{inst.id}-{prem_id}",
+                    "fields": {},
+                })
+
+    ops.append({
+        "op": "add_edge",
+        "rel": "HAS_TARGET",
+        "src": root_proof_id,
+        "dst": f"{proof_id}/{target_id}",
+        "edge_id": f"{proof_id}/has-target-{target_id}",
+        "fields": {},
+    })
+
     return PlanProposal(
         proof_id=proof_id,
         actor=actor,
