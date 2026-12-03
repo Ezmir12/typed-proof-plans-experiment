@@ -4,6 +4,8 @@ Unit tests pin single-module behavior; these tests pin the cross-module
 flows: build → check → aggregate → transform/induce → render/extract →
 commit. Each test fails if any stage of its pipeline breaks.
 """
+import pytest
+
 from tpps import eval_harness as EV
 from tpps.core import typecheck as T
 from tpps.domains import complex_analysis as CA
@@ -27,7 +29,7 @@ from tpps.reasoning.transform import elaboration_ready
 
 
 def test_rewriting_induction_lifecycle():
-    """Plan A checks → induction completes → corrected schema unblocks Plan C."""
+    """Plan A checks; induced schemas stay candidates without actual replay."""
     reg = example_registry()
     store = MockStore()
 
@@ -42,9 +44,10 @@ def test_rewriting_induction_lifecycle():
     induced = theorem6_completion()
     assert "Compress(plan-a, plan-b)" in induced.provenance
     reg.register(induced.schema)
-    reg.promote(induced.schema.id, decision=TrustDecision(
-        TrustStatus.KERNEL_VERIFIED, "test artifact",
-        artifact_ref=f"test://{induced.schema.id}"))
+    with pytest.raises(ValueError, match="independent replay"):
+        reg.promote(induced.schema.id, decision=TrustDecision(
+            TrustStatus.KERNEL_VERIFIED, "test artifact",
+            artifact_ref=f"test://{induced.schema.id}"))
 
     failure = plan_c_failure()
     assert failure.failed_condition == "no-remove"
@@ -52,10 +55,11 @@ def test_rewriting_induction_lifecycle():
 
     corrected = one_way_delete_schema()
     reg.register(corrected)
-    reg.promote(corrected.id, decision=TrustDecision(
-        TrustStatus.KERNEL_VERIFIED, "test artifact",
-        artifact_ref=f"test://{corrected.id}"))
-    assert reg.usable_in_committed(corrected.id)
+    with pytest.raises(ValueError, match="independent replay"):
+        reg.promote(corrected.id, decision=TrustDecision(
+            TrustStatus.KERNEL_VERIFIED, "test artifact",
+            artifact_ref=f"test://{corrected.id}"))
+    assert not reg.usable_in_committed(corrected.id)
 
 
 def test_evidence_closure_drives_render_and_commit():
@@ -90,19 +94,16 @@ def store_commit(plan: Plan, reg) -> object:
         lambda: ((r := T.check_plan(plan, reg)).ok, r.diagnostic))
 
 
-def test_kernel_discharge_closes_obligation():
-    """Mock kernel verification promotes an obligation and enables elaboration."""
+def test_mock_kernel_result_does_not_close_an_obligation():
+    """A mock result reference is not replay evidence."""
     kernel = KernelInterface(theorems={"WellFounded.lt_wf": True})
     ok, artifact = kernel.check_theorem("WellFounded.lt_wf")
-    assert ok and artifact.env_hash
+    assert ok and artifact.is_mock
 
-    discharged = Evidence(formal=Formal.KERNEL, kernel_system=artifact.system,
-                          env_hash=artifact.env_hash,
-                          reviewed=Reviewed.TWO_INDEPENDENT)
-    requirement = Evidence(formal=Formal.KERNEL, kernel_system="lean4+mathlib",
-                           env_hash="h", reviewed=Reviewed.INDEPENDENT)
-    assert is_closed(discharged, requirement)
-    assert elaboration_ready(True, True, True, True)
+    from tpps.adapters.kernel import replay_evidence
+    replay_result = replay_evidence()
+    assert replay_result.formal is Formal.NONE
+    assert not elaboration_ready(False, True, True, True)
 
 
 def test_cast_and_refutation_pipeline():
@@ -123,10 +124,12 @@ def test_cast_and_refutation_pipeline():
 
 
 def test_complex_analysis_prose_roundtrip():
-    """Liouville plan renders, extracts, reviews clean, and commits."""
+    """Liouville plan renders but does not close or commit without verified evidence."""
     reg = complex_registry()
     plan = CA.liouville_plan()
-    assert T.check_plan(plan, reg).ok
+    report = T.check_plan(plan, reg)
+    assert not report.ok
+    assert any(not item.side_conditions_certified for item in report.instances)
 
     requirement = Evidence(reviewed=Reviewed.INDEPENDENT)
     annotated = render(plan, "constant", requirement, Register.ANNOTATED)
@@ -141,11 +144,11 @@ def test_complex_analysis_prose_roundtrip():
     assert not accept(candidate, semantic_review(candidate, {"n0": "dropped-regularity"}))
 
     fta = fta_plan()
-    assert T.check_plan(fta, reg).ok
+    assert not T.check_plan(fta, reg).ok
     assert "contradiction" in render(fta, "const-g", Evidence(),
                                      Register.ANNOTATED).lower()
 
-    assert store_commit(plan, reg).check_ok
+    assert not store_commit(plan, reg).check_ok
 
 
 def test_bypass_drift_recorded_not_silently_accepted():

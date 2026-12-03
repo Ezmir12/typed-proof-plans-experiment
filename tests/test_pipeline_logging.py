@@ -13,13 +13,14 @@ STAGES = ("extract", "typecheck", "evidence", "creative", "render", "roundtrip")
 
 def _mock_registry() -> SchemaRegistry:
     reg = SchemaRegistry()
+    reg.allow_fixture_schemas = True
     reg.register(MethodSchema(
         id="Step", premises=[Shape("ClaimA", (Var("x"),))],
         conclusion=Shape("ClaimB", (Var("x"),)), conditions=[],
         checker=lambda ctx: True, elaborator="elab-Step",
         soundness_theorem="Thm-Step"))
-    reg.promote("Step", decision=TrustDecision(
-        TrustStatus.KERNEL_VERIFIED, "test artifact", artifact_ref="test://Step"))
+    reg.promote(
+        "Step", decision=TrustDecision(TrustStatus.FIXTURE, "pipeline fixture"))
     return reg
 
 
@@ -117,3 +118,38 @@ def test_retry_feeds_diagnostic_verbatim_and_succeeds(tmp_path):
                      if r["stage"] == "extract" and r["event"] == "end")
     assert first_end["output_summary"]["will_retry"] is True
     assert res.accepted
+
+
+def test_fixture_registry_requires_explicit_demo_or_test_selection(tmp_path):
+    from tpps.examples import plan_a
+
+    plan = plan_a()
+    candidate = CandidatePlan(
+        [
+            ExtractedNode(node.stmt.shape, "fixture source", 0.9,
+                          f"claim {node.stmt.shape.head}", "explicit fixture")
+            for node in plan.stmts.values()
+        ],
+        plan,
+    )
+    hooks = PipelineHooks(extract_fn=lambda _text: candidate)
+
+    default_result = run_pipeline(
+        "finite active-domain saturation",
+        log_dir=str(tmp_path),
+        hooks=hooks,
+        extractor="llm",
+    )
+    assert not default_result.accepted
+    assert "terminates" in default_result.open_nodes
+    assert any("no verified committed trust" in item
+               for item in default_result.diagnostics)
+
+    demo_result = run_pipeline(
+        "finite active-domain saturation",
+        log_dir=str(tmp_path),
+        hooks=hooks,
+        extractor="demo",
+    )
+    assert demo_result.accepted
+    assert not demo_result.target_closed

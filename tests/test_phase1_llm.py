@@ -113,13 +113,15 @@ def test_t21_reworded_generalizes(tmp_path):
     nl = _fixture_nl("taint_propagation_reworded.md", "Reworded NL input")
     res = run_pipeline(nl, log_dir=str(tmp_path), hooks=hooks)
     assert res.accepted, f"candidate rejected; see {res.log_path}"
-    inst = next(iter(res.plan.insts.values()))
+    assert res.plan is not None
+    plan = res.plan
+    inst = next(iter(plan.insts.values()))
     if (inst.schema_ref == "FiniteActiveDomainSaturation"
-            and not inst.obligations and T.check_plan(res.plan, reg).ok):
+            and not inst.obligations and T.check_plan(plan, reg).ok):
         print("T2.1 preferred path: one-instance FiniteActiveDomainSaturation")
     else:
-        _assert_taint_checklist(res.plan, reg, "T2.1-minimum")
-        _assert_spans_grounded(res.plan, nl, "T2.1-minimum")
+        _assert_taint_checklist(plan, reg, "T2.1-minimum")
+        _assert_spans_grounded(plan, nl, "T2.1-minimum")
         print("T2.1 minimum path: WFMeasure skeleton")
 
 

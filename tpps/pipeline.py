@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from tpps.adapters.extract import CandidatePlan, ExtractedNode
-from tpps.core.closure import close_plan
+from tpps.core.closure import ClosureResult, close_plan
 from tpps.core.evidence import (BOTTOM, Evidence, Reviewed, aggregate, conjoin,
                                 is_closed)
 from tpps.core.plan import Plan, Provenance, StmtNode
@@ -54,23 +54,46 @@ class RunResult:
     target_closed: bool = False
     evidence_by_node: dict = field(default_factory=dict)
     diffs: list = field(default_factory=list)
+    refuted: set[str] = field(default_factory=set)
+    inconsistent: set[str] = field(default_factory=set)
+    open_nodes: set[str] = field(default_factory=set)
+    diagnostics: list[str] = field(default_factory=list)
 
 
 # --- Demo defaults (deterministic stand-ins, not stage logic) ---
 
-def _demo_registry() -> SchemaRegistry:
-    from tpps.examples import complex_registry, example_registry
-    base = example_registry()
-    for sid, schema in complex_registry().schemas.items():
+def _default_registry() -> SchemaRegistry:
+    from tpps.domains import complex_analysis as CA
+    from tpps.domains import rewriting as RW
+
+    base = RW.schema_library()
+    comp = CA.schema_library()
+    for sid, schema in comp.schemas.items():
         if sid not in base.schemas:
             base.schemas[sid] = schema
+    for pair in comp.regimes.pairs:
+        base.regimes.add(*pair)
     return base
+
+
+def _demo_registry() -> SchemaRegistry:
+    from tpps.core.schema import TrustStatus
+    from tpps.core.trust import TrustDecision
+
+    registry = _default_registry()
+    registry.allow_fixture_schemas = True
+    for sid in registry.schemas:
+        registry.promote(
+            sid,
+            decision=TrustDecision(TrustStatus.FIXTURE, "explicit demo fixture"),
+        )
+    return registry
 
 
 def _demo_extract(nl_text: str) -> CandidatePlan:
     """DEV/DEMO ONLY: keyword-mapped candidates, not real extraction.
 
-    Reachable only via TPPS_EXTRACTOR=demo or an explicit hooks.extract_fn.
+    Reachable only via an explicitly selected demo extractor.
     Anything else becomes a single open claim."""
     from tpps.domains import complex_analysis as CA
     from tpps.domains import rewriting as RW
@@ -115,8 +138,9 @@ def _primary_target(plan: Plan) -> str:
     return sorted(cands)[0]
 
 
-def _aggregate_plan(plan: Plan, registry: SchemaRegistry) -> dict[str, object]:
-    return close_plan(plan, registry).evidence
+def _aggregate_plan(plan: Plan, registry: SchemaRegistry) -> ClosureResult:
+    """Return full ClosureResult (evidence, support, refuted, inconsistent, open_nodes, diagnostics)."""
+    return close_plan(plan, registry)
 
 
 def _diagnostics(report) -> list[str]:
@@ -212,8 +236,12 @@ def run_pipeline(nl_text: str, log_dir: str | Path = "logs/runs",
     settings = settings or load_config()
     if extractor is not None:
         settings = replace_settings_extractor(settings, extractor)
-    registry_fn = hooks.registry_fn or _demo_registry
-    registry = registry_fn()
+    if hooks.registry_fn is not None:
+        registry = hooks.registry_fn()
+    elif settings.app.extractor == "demo":
+        registry = _demo_registry()
+    else:
+        registry = _default_registry()
     requirement = hooks.requirement or DEFAULT_REQUIREMENT
     trigger_fn = hooks.creative_trigger_fn or _default_trigger
     # Resolve before creating the logger: an unknown mode fails explicitly
@@ -223,9 +251,21 @@ def run_pipeline(nl_text: str, log_dir: str | Path = "logs/runs",
     logger = StageLogger(log_dir, level)
     plan: Plan | None = None
 
-    def done(accepted=False, target_closed=False, evidence_by_node=None, diffs=None):
-        return RunResult(logger.run_id, str(logger.path), plan, accepted,
-                         target_closed, evidence_by_node or {}, diffs or [])
+    def done(accepted=False, target_closed=False, evidence_by_node=None,
+             diffs=None, closure_result: ClosureResult | None = None):
+        return RunResult(
+            logger.run_id,
+            str(logger.path),
+            plan,
+            accepted,
+            target_closed,
+            evidence_by_node or {},
+            diffs or [],
+            refuted=set(closure_result.refuted) if closure_result else set(),
+            inconsistent=set(closure_result.inconsistent) if closure_result else set(),
+            open_nodes=set(closure_result.open_nodes) if closure_result else set(),
+            diagnostics=list(closure_result.diagnostics) if closure_result else [],
+        )
 
     single_shot = lambda text: attempt(text, "")
     max_attempts = 1 + (settings.app.extract_retries if feedback else 0)
@@ -283,15 +323,18 @@ def run_pipeline(nl_text: str, log_dir: str | Path = "logs/runs",
     accepted = report.ok
 
     # 3. evidence
+    closure_result: ClosureResult | None = None
     with logger.stage("evidence", {"plan_id": plan.id}) as st:
-        closure_result = close_plan(plan, registry)
+        closure_result = _aggregate_plan(plan, registry)
         mus = closure_result.evidence
+        if closure_result.inconsistent:
+            accepted = False
         per_node = {nid: {"formal": mu.formal.name, "certified": mu.certified.name,
                           "reviewed": mu.reviewed.name, "empirical": mu.empirical.name,
                           "fresh": mu.fresh.name} for nid, mu in mus.items()}
         closure = {nid: is_closed(mu, requirement) for nid, mu in mus.items()}
         target = _primary_target(plan)
-        target_closed = closure.get(target, False)
+        target_closed = closure.get(target, False) and target not in closure_result.inconsistent
         st.set_output({"per_node_evidence": per_node, "closure_status": closure,
                        "target": target, "target_closed": target_closed,
                        "support": {nid: sorted(nodes)
@@ -342,8 +385,8 @@ def run_pipeline(nl_text: str, log_dir: str | Path = "logs/runs",
             diffs = [{"kind": "extraction",
                       "detail": f"re-extraction declined: {exc}"}]
             st.set_output({"match": False, "diffs": diffs})
-            return done(accepted, target_closed, mus, diffs)
+            return done(accepted, target_closed, mus, diffs, closure_result)
         diffs = _diff_plans(plan, re_extracted.plan)
         st.set_output({"match": not diffs, "diffs": diffs})
 
-    return done(accepted, target_closed, mus, diffs)
+    return done(accepted, target_closed, mus, diffs, closure_result)
