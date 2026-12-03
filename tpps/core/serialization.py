@@ -6,7 +6,7 @@ registry at validation time.
 """
 from __future__ import annotations
 
-from enum import Enum, IntEnum
+import json
 from typing import Any
 
 from .evidence import Certified, Empirical, Evidence, Formal, Fresh, Reviewed
@@ -14,7 +14,7 @@ from .plan import (Layer, MethodInstance, Plan, Provenance, Role, StmtNode,
                    TransformRecord)
 from .stmt import App, BVar, Binder, Const, CtxEntry, Shape, Stmt, Var
 
-SERIALIZATION_VERSION = 1
+SERIALIZATION_VERSION = 2
 
 
 class SerializationError(ValueError):
@@ -161,6 +161,8 @@ def _decode_stmt(value: object) -> Stmt:
 
 
 def _encode_value(value: object) -> object:
+    if isinstance(value, Shape):
+        return {"shape": _encode_shape(value)}
     if isinstance(value, (Var, BVar, Const, App, Binder)):
         return {"term": _encode_term(value)}
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -169,23 +171,55 @@ def _encode_value(value: object) -> object:
         return [_encode_value(item) for item in value]
     if isinstance(value, tuple):
         return {"tuple": [_encode_value(item) for item in value]}
+    if isinstance(value, (set, frozenset)):
+        kind = "frozenset" if isinstance(value, frozenset) else "set"
+        items = [_encode_value(item) for item in value]
+        items.sort(key=lambda item: json.dumps(
+            item, sort_keys=True, separators=(",", ":")))
+        return {kind: items}
     if isinstance(value, dict):
         return {
             "dict": [[_encode_value(key), _encode_value(item)]
                      for key, item in value.items()]
         }
+    from tpps.domains.rewriting import IntLessThanGuard, MM2Rule
+    if isinstance(value, IntLessThanGuard):
+        return {"guard": {
+            "kind": "int-less-than",
+            "left": value.left,
+            "right": value.right,
+        }}
+    if isinstance(value, MM2Rule):
+        return {"mm2_rule": {
+            "id": value.id,
+            "antecedents_ext": _encode_value(value.antecedents_ext),
+            "antecedents_grounded": _encode_value(value.antecedents_grounded),
+            "consequents": _encode_value(value.consequents),
+            "conditions": _encode_value(value.conditions),
+            "remove_template": _encode_value(value.remove_template),
+        }}
     raise SerializationError(f"unsupported substitution value: {type(value).__name__}")
 
 
 def _decode_value(value: object) -> object:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, list):
+        return [_decode_value(item) for item in value]
     data = _object(value, "value")
     keys = set(data)
+    if keys == {"shape"}:
+        return _decode_shape(data["shape"])
     if keys == {"term"}:
         return _decode_term(data["term"])
     if keys == {"tuple"}:
         return tuple(_decode_value(item) for item in _list(data, "tuple"))
+    if keys in ({"set"}, {"frozenset"}):
+        decoded = [_decode_value(item) for item in _list(data, next(iter(keys)))]
+        try:
+            return set(decoded) if "set" in keys else frozenset(decoded)
+        except TypeError as exc:
+            raise SerializationError("set metadata items must be hashable") from exc
     if keys == {"dict"}:
         result = {}
         for pair in _list(data, "dict"):
@@ -194,6 +228,32 @@ def _decode_value(value: object) -> object:
                 raise SerializationError("dictionary entry must contain two values")
             result[_decode_value(items[0])] = _decode_value(items[1])
         return result
+    if keys == {"guard"}:
+        guard = _object(data["guard"], "guard")
+        if _string(guard, "kind") != "int-less-than":
+            raise SerializationError("unknown grounded guard kind")
+        from tpps.domains.rewriting import IntLessThanGuard
+        return IntLessThanGuard(
+            _string(guard, "left"), _string(guard, "right"))
+    if keys == {"mm2_rule"}:
+        rule = _object(data["mm2_rule"], "MM2 rule")
+        from tpps.domains.rewriting import IntLessThanGuard, MM2Rule
+        fields = {
+            "antecedents_ext": _decode_value(rule.get("antecedents_ext")),
+            "antecedents_grounded": _decode_value(
+                rule.get("antecedents_grounded")),
+            "consequents": _decode_value(rule.get("consequents")),
+            "conditions": _decode_value(rule.get("conditions")),
+            "remove_template": _decode_value(rule.get("remove_template")),
+        }
+        if any(not isinstance(item, tuple) for item in fields.values()):
+            raise SerializationError("MM2 rule fields must decode to tuples")
+        if not all(isinstance(item, str) for item in fields["conditions"]):
+            raise SerializationError("MM2 rule conditions must contain strings")
+        if not all(isinstance(guard, IntLessThanGuard)
+                   for guard in fields["antecedents_grounded"]):
+            raise SerializationError("unsupported MM2 grounded guard")
+        return MM2Rule(id=_string(rule, "id"), **fields)
     raise SerializationError("unknown serialized value wrapper")
 
 
@@ -298,6 +358,7 @@ def encode_plan(plan: Plan) -> dict[str, Any]:
             for role in sorted(plan.roles, key=lambda item: (
                 item.object_ref, item.role_name, item.annotation))
         ],
+        "metadata": _encode_value(plan.metadata),
     }
 
 
@@ -336,6 +397,10 @@ def decode_plan(payload: dict) -> Plan:
             _string(data, "role_name"),
             _string(data, "annotation"),
         ))
+    metadata = _decode_value(payload.get("metadata", {"dict": []}))
+    if not isinstance(metadata, dict):
+        raise SerializationError("plan metadata must decode to a dictionary")
+    plan.metadata = metadata
     return plan
 
 
