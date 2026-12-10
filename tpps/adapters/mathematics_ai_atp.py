@@ -10,12 +10,15 @@ with empty formal evidence until accepted by replay and promotion.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import json
 from typing import Any, Mapping
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from tpps.core.certificates import CertificateRecord, CertificateStatus
-from tpps.core.evidence import Empirical, Evidence, Formal
+from tpps.core.evidence import Empirical, Evidence
 from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, StmtNode
-from tpps.core.stmt import Shape, Stmt, Var
+from tpps.core.stmt import Shape, Stmt
 
 
 REQUEST_REQUIRED_FIELDS = (
@@ -32,6 +35,37 @@ REQUEST_REQUIRED_FIELDS = (
 )
 
 
+@dataclass(frozen=True)
+class LeanGoal:
+    """An exact Lean proposition and its local hypotheses.
+
+    A typed TPPS ``Stmt`` is not itself a Lean expression; callers must supply
+    an explicit erasure rather than silently dropping shape arguments.
+    """
+
+    proposition: str
+    hypotheses: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.proposition, str) or not self.proposition.strip():
+            raise ValueError("Lean proposition must be a non-empty string")
+        if not isinstance(self.hypotheses, tuple):
+            raise TypeError("Lean hypotheses must be a tuple of local-context strings")
+        if any(not isinstance(item, str) or not item.strip() for item in self.hypotheses):
+            raise ValueError("Lean hypotheses must be non-empty strings")
+
+    @property
+    def sha256(self) -> str:
+        encoded = json.dumps(
+            {"proposition": self.proposition, "hypotheses": self.hypotheses},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        import hashlib
+
+        return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 def build_search_request(
     *,
     proof_id: str,
@@ -44,23 +78,18 @@ def build_search_request(
     lean_source_artifact: str,
     environment_id: str,
     environment_hash: str,
-    goal: Stmt | StmtNode | str,
-    context: list[str] | None = None,
+    goal: LeanGoal,
     budget: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a validated request mapping to FormalATP / Mathematics-ai-atp.
 
-    Validates presence of all mandatory protocol fields.
+    Keeps integration provenance beside the exact Lean goal. TPPS statements
+    must first pass through an explicit erasure into ``LeanGoal``.
     """
-    if isinstance(goal, StmtNode):
-        goal_text = str(goal.stmt.shape.head)
-        ctx = [c.expr for c in goal.stmt.context]
-    elif isinstance(goal, Stmt):
-        goal_text = str(goal.shape.head)
-        ctx = [c.expr for c in goal.context]
-    else:
-        goal_text = str(goal)
-        ctx = list(context or [])
+    if not isinstance(goal, LeanGoal):
+        raise TypeError(
+            "goal must be an exact LeanGoal; typed TPPS statements need explicit erasure"
+        )
 
     req: dict[str, Any] = {
         "proof_id": proof_id,
@@ -73,8 +102,8 @@ def build_search_request(
         "lean_source_artifact": lean_source_artifact,
         "environment_id": environment_id,
         "environment_hash": environment_hash,
-        "goal_text": goal_text,
-        "context": ctx,
+        "goal_text": goal.proposition,
+        "context": list(goal.hypotheses),
     }
     if budget is not None:
         req["budget"] = dict(budget)
@@ -85,6 +114,90 @@ def build_search_request(
         raise ValueError(f"missing required search request fields: {missing}")
 
     return req
+
+
+def build_prove_payload(
+    goal: LeanGoal,
+    *,
+    backend: str = "accepted-gnn",
+    budget: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the payload accepted by Mathematics-ai-atp's ``POST /prove``."""
+    if not isinstance(goal, LeanGoal):
+        raise TypeError("goal must be an exact LeanGoal")
+    if not isinstance(backend, str) or not backend.strip():
+        raise ValueError("ATP backend must be a non-empty string")
+
+    payload: dict[str, Any] = {
+        "backend": backend.strip(),
+        "goal": goal.proposition,
+        "hypotheses": list(goal.hypotheses),
+    }
+    if budget is not None:
+        supported_budget_fields = {"max_depth", "max_nodes", "timeout"}
+        unsupported = sorted(set(budget) - supported_budget_fields)
+        if unsupported:
+            raise ValueError(f"unsupported /prove budget fields: {unsupported}")
+        if any(value is None for value in budget.values()):
+            raise ValueError("ATP budget values must not be None")
+        payload.update(budget)
+    return payload
+
+
+def search_with_mathematics_ai_atp(
+    base_url: str,
+    goal: LeanGoal,
+    *,
+    budget: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Request a proof-search result from Mathematics-ai-atp's `/prove` API.
+
+    The response is untrusted search output. A solved response is still only a
+    candidate until its trace is replayed independently with Lean.
+    """
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("ATP base_url must be a non-empty URL")
+    if timeout <= 0:
+        raise ValueError("ATP request timeout must be positive")
+
+    url = f"{base_url.rstrip('/')}/prove"
+    body = json.dumps(
+        build_prove_payload(goal, budget=budget),
+        separators=(",", ":"),
+    ).encode("utf-8")
+    request = Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            response_body = response.read()
+    except HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"Mathematics-ai-atp returned HTTP {exc.code}: {detail}"
+        ) from exc
+    except URLError as exc:
+        raise RuntimeError(
+            f"could not reach Mathematics-ai-atp at {url}: {exc.reason}"
+        ) from exc
+
+    try:
+        result = json.loads(response_body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("Mathematics-ai-atp returned invalid JSON") from exc
+    if not isinstance(result, dict):
+        raise ValueError("Mathematics-ai-atp response must be a JSON object")
+    if not isinstance(result.get("solved"), bool):
+        raise ValueError("Mathematics-ai-atp response is missing boolean 'solved'")
+    if result["solved"] and not isinstance(result.get("proof_trace"), dict):
+        raise ValueError(
+            "Mathematics-ai-atp reported solved without a structured proof_trace"
+        )
+    return result
 
 
 @dataclass

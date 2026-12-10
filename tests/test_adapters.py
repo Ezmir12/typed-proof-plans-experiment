@@ -3,9 +3,12 @@ import pytest
 
 from tpps.adapters.mathematics_ai_atp import (
     ConvertedSearchResult,
+    LeanGoal,
+    build_prove_payload,
     build_search_request,
     convert_search_result,
 )
+from tpps.adapters.lean_replay import render_replay_source
 from tpps.adapters.persistent_atp import (
     CommitGateRejectionError,
     apply_commit_provenance,
@@ -14,7 +17,7 @@ from tpps.adapters.persistent_atp import (
     submit_to_commit_gate,
 )
 from tpps.core.certificates import CertificateStatus
-from tpps.core.evidence import Evidence, Formal
+from tpps.core.evidence import Formal
 from tpps.core.plan import Layer, MethodInstance, Plan, StmtNode
 from tpps.core.stmt import Shape, Stmt
 
@@ -35,11 +38,24 @@ def test_build_search_request_validates_required_fields():
         lean_source_artifact="art-source-123",
         environment_id="env-lean4",
         environment_hash="env-hash-abc",
-        goal=Stmt(shape=Shape("Terminates")),
+        goal=LeanGoal(
+            proposition="let n : Nat := 1; n + 0 = 1",
+            hypotheses=("h : 1 = 1",),
+        ),
     )
     assert req["proof_id"] == "proof-001"
     assert req["run_id"] == "run-001"
-    assert req["goal_text"] == "Terminates"
+    assert req["goal_text"] == "let n : Nat := 1; n + 0 = 1"
+    assert req["context"] == ["h : 1 = 1"]
+    assert build_prove_payload(
+        LeanGoal(req["goal_text"], tuple(req["context"])),
+        budget={"max_depth": 3},
+    ) == {
+        "backend": "accepted-gnn",
+        "goal": "let n : Nat := 1; n + 0 = 1",
+        "hypotheses": ["h : 1 = 1"],
+        "max_depth": 3,
+    }
 
     # Missing required field raises ValueError
     with pytest.raises(ValueError, match="missing required search request fields"):
@@ -54,7 +70,65 @@ def test_build_search_request_validates_required_fields():
             lean_source_artifact="art-source-123",
             environment_id="env-lean4",
             environment_hash=None,  # missing environment_hash!
-            goal="Goal",
+            goal=LeanGoal("Goal"),
+        )
+
+
+def test_search_request_rejects_typed_statement_without_explicit_erasure():
+    with pytest.raises(TypeError, match="exact LeanGoal"):
+        build_search_request(
+            proof_id="proof-001",
+            claim_id="claim-001",
+            formal_declaration_id="decl-001",
+            run_id="run-001",
+            base_revision=0,
+            lease_id="lease-001",
+            fencing_token=1,
+            lean_source_artifact="source",
+            environment_id="lean4",
+            environment_hash="sha256:abc",
+            goal=Stmt(shape=Shape("Terminates", (Shape("R").term(),))),
+        )
+
+
+def test_lean_replay_source_is_bound_to_the_exact_search_goal():
+    goal = LeanGoal("1 + 1 = 2")
+    trace = {
+        "goal": goal.proposition,
+        "tactic": "norm_num",
+        "arguments": [],
+        "subgoals": [],
+    }
+
+    source = render_replay_source(goal, trace, "replayed_candidate")
+    assert "theorem replayed_candidate : 1 + 1 = 2 := by" in source
+    assert "  norm_num" in source
+    assert "#print axioms replayed_candidate" in source
+
+    with pytest.raises(ValueError, match="root does not match"):
+        render_replay_source(
+            goal,
+            {**trace, "goal": "2 + 2 = 4"},
+            "replayed_candidate",
+        )
+
+
+def test_lean_replay_artifact_rejects_unattested_construction(tmp_path):
+    from tpps.adapters.lean_replay import LeanReplayArtifact
+
+    with pytest.raises(ValueError, match="only be created by the replay runner"):
+        LeanReplayArtifact(
+            theorem_name="fake",
+            source_path=tmp_path / "fake.lean",
+            source_sha256="sha256:" + "0" * 64,
+            goal_sha256="sha256:" + "0" * 64,
+            trace_sha256="sha256:" + "0" * 64,
+            environment_sha256="sha256:" + "0" * 64,
+            lean_version="Lean 4",
+            replayed_at="now",
+            sorry_detected=False,
+            stdout="",
+            _verification_key=object(),
         )
 
 
