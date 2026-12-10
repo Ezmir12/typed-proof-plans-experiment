@@ -9,9 +9,6 @@ wheels/
 # Virtual environments
 .venv
 
-# Local-only docs: agent instructions and the requirements draft stay untracked
-AGENTS.md
-SRS_Typed_Proof_Plans.md
 
 # Local setup: copy config.example.toml / .env.example; secrets come from env vars only
 config.toml
@@ -19,3 +16,6 @@ config.toml
 
 # Pipeline run logs
 logs/
+
+# Lean / Lake build cache
+.lake/

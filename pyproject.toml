@@ -6,6 +6,11 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = []
 
+[project.optional-dependencies]
+commit-gate = [
+    "persistent-atp @ git+https://github.com/iCog-Labs-Dev/persistent-atp.git@2f3ac00ae4ced1f9a508df6bc0379fe97a152323",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
