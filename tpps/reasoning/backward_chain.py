@@ -42,7 +42,15 @@ class TypedResidual:
 
 
 def classify_residual(residual: TypedResidual, hint: str = "") -> str:
-    """Critic classification of a residual into one of the seven fixed classes."""
+    """Classify a residual using structural graph/regime state first, then hint."""
+    if residual.origin_schema == "cycle":
+        return "bad decomposition"
+    if residual.origin_schema == "budget-exhausted":
+        return "overstrong target"
+    if residual.origin_schema == "AuxiliaryFunction" or residual.shape.regime == "aux-division":
+        return "auxiliary-construction request"
+    if "mismatch" in residual.context.lower() or "cast" in residual.context.lower():
+        return "representation mismatch"
     h = (hint + " " + residual.shape.head + " " + residual.context).lower()
     if "librar" in h or "generaliz" in h:
         return "missing library entry"
@@ -121,10 +129,12 @@ class BackwardChainer:
         *,
         max_depth: int = 5,
         max_nodes: int = 100,
+        regime_covers: dict[str, tuple[str, ...]] | None = None,
     ) -> None:
         self.registry = registry
         self.max_depth = max_depth
         self.max_nodes = max_nodes
+        self.regime_covers = dict(regime_covers or {})
         self._node_count = 0
 
     def search(
@@ -159,11 +169,17 @@ class BackwardChainer:
         node = GoalNode(target=target, depth=depth)
 
         # 1. Base cases: known theorem, already present in plan, or cycle
-        if target.head in known or target.head in plan:
+        # Support regime-qualified entries like "Bounded@Dbar(0,R)" as well as head names.
+        qualified = f"{target.head}@{target.regime}" if target.regime else target.head
+        if (
+            (not target.regime and (target.head in known or target.head in plan))
+            or qualified in known
+            or qualified in plan
+        ):
             node.is_axiom = True
             return node
 
-        target_key = f"{target.head}({','.join(str(a) for a in target.args)})"
+        target_key = f"{target.head}@{target.regime}({','.join(str(a) for a in target.args)})"
         if target_key in active_shapes:
             # Cycle detected along derivation path
             r = TypedResidual(
@@ -198,7 +214,34 @@ class BackwardChainer:
                         continue
                 matching_schemas.append((schema, sub))
 
-        if not matching_schemas:
+        new_active = active_shapes | {target_key}
+
+        # 2b. Regime-union cover splitting (e.g. C -> Dbar(0,R) U {|z|>=R})
+        if target.regime in self.regime_covers:
+            cover_parts = self.regime_covers[target.regime]
+            cover_branch = AndBranch(
+                schema_id=f"RegimeCover({target.regime})",
+                subst={},
+                obligations=[
+                    Shape(target.head, target.args, regime=part, sort=target.sort)
+                    for part in cover_parts
+                ],
+            )
+            for part in cover_parts:
+                part_goal = Shape(target.head, target.args, regime=part, sort=target.sort)
+                cover_branch.subgoals.append(self._search_node(
+                    part_goal,
+                    depth=depth + 1,
+                    active_shapes=new_active,
+                    known=known,
+                    plan=plan,
+                    parent_schema=cover_branch.schema_id,
+                ))
+            node.alternatives.append(cover_branch)
+            if cover_branch.is_closed:
+                return node
+
+        if not matching_schemas and not node.alternatives:
             # No schema produces this shape
             r = TypedResidual(
                 shape=target,
@@ -210,10 +253,18 @@ class BackwardChainer:
             return node
 
         # 3. Explore each schema as an OR-alternative
-        new_active = active_shapes | {target_key}
         for schema, sub in matching_schemas:
-            # Instantiate premises and obligations under substitution
-            inst_premises = [p.instantiate(sub) for p in schema.premises]
+            # Instantiate premises and obligations under substitution, preserving
+            # target regime context when schema premises leave regime unspecified.
+            inst_premises = []
+            for p in schema.premises:
+                inst_p = p.instantiate(sub)
+                if target.regime and not inst_p.regime and not schema.conclusion.regime:
+                    inst_p = Shape(
+                        inst_p.head, inst_p.args,
+                        regime=target.regime, sort=inst_p.sort,
+                    )
+                inst_premises.append(inst_p)
             inst_obligations = [o.instantiate(sub) for o in schema.obligation_templates]
 
             branch = AndBranch(
