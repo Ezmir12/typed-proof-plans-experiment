@@ -100,8 +100,11 @@ class EvidenceClosure:
                     poisoned = True
                 dep_evidence, dep_support = self.close_node(
                     dependency, active)
-                if is_kernel_refuted(
-                        self.plan.stmts[dependency].counter_evidence):
+                if (
+                    dependency in self._inconsistent
+                    or is_kernel_refuted(
+                        self.plan.stmts[dependency].counter_evidence)
+                ):
                     poisoned = True
                 parts.append(dep_evidence)
                 if not poisoned:
@@ -125,6 +128,8 @@ class EvidenceClosure:
             tr_support: set[str] = {node_id, tr.source}
             poisoned = is_kernel_refuted(src_node.counter_evidence)
             src_ev, src_sup = self.close_node(tr.source, active)
+            if tr.source in self._inconsistent:
+                poisoned = True
             tr_parts.append(src_ev)
             tr_support |= src_sup
 
@@ -136,6 +141,8 @@ class EvidenceClosure:
                 if is_kernel_refuted(obl_node.counter_evidence):
                     poisoned = True
                 obl_ev, obl_sup = self.close_node(obl_id, active)
+                if obl_id in self._inconsistent:
+                    poisoned = True
                 tr_parts.append(obl_ev)
                 tr_support |= obl_sup
 

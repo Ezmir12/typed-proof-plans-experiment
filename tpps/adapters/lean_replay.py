@@ -24,6 +24,8 @@ class LeanReplayError(RuntimeError):
 _REPLAY_VERIFICATION_KEY = object()
 
 
+_ALLOWED_LEAN_AXIOMS = frozenset({"propext", "Classical.choice", "Quot.sound"})
+
 _SUPPORTED_TACTICS = frozenset({
     "aesop", "assumption", "cases", "change", "constructor", "contradiction",
     "decide", "exact", "ext", "intro", "left", "linarith", "norm_num",
@@ -115,8 +117,8 @@ def _trace_tactics(trace: Mapping[str, Any]) -> list[str]:
         if tactic.strip() not in _SUPPORTED_TACTICS:
             raise ValueError(f"unsupported Lean tactic in ATP trace: {tactic!r}")
         command = " ".join([tactic, *arguments]).strip()
-        if "\n" in command or "\r" in command:
-            raise ValueError("proof trace tactics must be single-line commands")
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in command):
+            raise ValueError("proof trace tactics must contain only printable ASCII characters")
         lowered = command.lower()
         if any(token in lowered for token in (
             "run_tac", "elab", "#eval", "unsafe", "io.", ";", "by ",
@@ -178,18 +180,11 @@ def _digest_environment(
     lean_version: str,
     compiler_command: tuple[str, ...],
 ) -> str:
+    """Hash pinned Lean toolchain, compiler version, and project source/manifest files."""
+    del compiler_command
     digest = hashlib.sha256()
     digest.update(lean_version.encode("utf-8"))
     digest.update(b"\0")
-    digest.update(os.path.realpath(compiler_command[0]).encode("utf-8"))
-    digest.update(b"\0")
-    digest.update(json.dumps(compiler_command[1:]).encode("utf-8"))
-    digest.update(b"\0")
-    for name in ("PATH", "HOME", "ELAN_HOME", "TMPDIR"):
-        digest.update(name.encode("utf-8"))
-        digest.update(b"=")
-        digest.update(os.environ.get(name, "").encode("utf-8"))
-        digest.update(b"\0")
     included_names = {"lean-toolchain", "lakefile.toml", "lakefile.lean",
                       "lake-manifest.json"}
     files = [
@@ -320,19 +315,30 @@ def replay_tactic_trace(
             f"(exit {result.returncode}):\n{result.stdout}{result.stderr}"
         )
     compiler_output = result.stdout + result.stderr
-    has_axiom_report = (
-        "depends on axioms" in compiler_output
-        or "does not depend on any axioms" in compiler_output
+    sorry_detected = "sorryAx" in compiler_output
+    axioms_match = re.search(
+        rf"'{re.escape(theorem_name)}'\s+depends on axioms:\s*\[([^\]]*)\]",
+        compiler_output,
     )
-    if theorem_name not in compiler_output or not has_axiom_report:
+    no_axioms_match = re.search(
+        rf"'{re.escape(theorem_name)}'\s+does not depend on any axioms",
+        compiler_output,
+    )
+    if no_axioms_match is not None:
+        used_axioms: set[str] = set()
+    elif axioms_match is not None:
+        used_axioms = {
+            item.strip() for item in axioms_match.group(1).split(",") if item.strip()
+        }
+    else:
         raise LeanReplayError(
             f"Lean did not return the expected axiom report for {theorem_name!r}"
         )
-    sorry_detected = "sorryAx" in compiler_output
-    if sorry_detected:
+    disallowed_axioms = sorted(used_axioms - _ALLOWED_LEAN_AXIOMS)
+    if sorry_detected or disallowed_axioms:
         raise LeanReplayError(
-            f"Lean accepted the candidate but its axiom report contains sorryAx: "
-            f"{source_path}"
+            f"Lean accepted the candidate with disallowed axioms "
+            f"{disallowed_axioms or ['sorryAx']}: {source_path}"
         )
 
     return LeanReplayArtifact(

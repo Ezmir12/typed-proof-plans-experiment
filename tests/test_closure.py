@@ -99,6 +99,25 @@ def test_inconsistent_flagged_when_support_is_refuted():
     assert "target" in result.inconsistent
 
 
+def test_inconsistent_propagates_transitively_to_target():
+    plan = Plan("chain-inconsistent")
+    plan.add_stmt(StmtNode(
+        "C",
+        Stmt(shape=Shape("Premise")),
+        evidence=Evidence(formal=Formal.KERNEL, env_hash="env-001"),
+        counter_evidence=Evidence(formal=Formal.KERNEL, env_hash="env-001"),
+    ))
+    plan.add_stmt(StmtNode("B", Stmt(shape=Shape("Conclusion"))))
+    plan.add_stmt(StmtNode("A", Stmt(shape=Shape("Conclusion"))))
+    plan.add_inst(MethodInstance("i-cb", "derive", ["C"], "B"))
+    plan.add_inst(MethodInstance("i-ba", "derive", ["B"], "A"))
+
+    result = EvidenceClosure(plan, _registry("derive")).close_plan()
+
+    assert "C" in result.refuted
+    assert {"B", "A"}.issubset(result.inconsistent)
+
+
 def test_invalidation_recomputes_cached_node_evidence():
     plan = _plan(include_alternative=False)
     plan.stmts["target"].evidence = Evidence(certified=Certified.CERTIFIED)

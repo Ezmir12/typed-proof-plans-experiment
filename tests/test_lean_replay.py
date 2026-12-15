@@ -115,10 +115,46 @@ def test_lean_replay_rejects_toolchain_mismatch_and_sorry(tmp_path: Path):
             "subprocess.run",
             side_effect=_fake_lean_run("'tpps_replayed_candidate' depends on axioms: [sorryAx]\n"),
         ):
-            with pytest.raises(LeanReplayError, match="sorryAx"):
+            with pytest.raises(LeanReplayError, match="disallowed axioms"):
                 replay_tactic_trace(
                     goal, trace, project_root=LEAN_PROJECT, artifact_dir=tmp_path / "out2",
                 )
+
+        with patch(
+            "subprocess.run",
+            side_effect=_fake_lean_run("'tpps_replayed_candidate' depends on axioms: [Lean.ofReduceBool]\n"),
+        ):
+            with pytest.raises(LeanReplayError, match="Lean.ofReduceBool"):
+                replay_tactic_trace(
+                    goal, trace, project_root=LEAN_PROJECT, artifact_dir=tmp_path / "out3",
+                )
+
+        with patch("subprocess.run", side_effect=_fake_lean_run()), pytest.raises(ValueError, match="printable ASCII"):
+            replay_tactic_trace(
+                goal,
+                {"goal": goal.proposition, "tactic": "exact", "arguments": ["h\u2028--"], "subgoals": []},
+                project_root=LEAN_PROJECT,
+                artifact_dir=tmp_path / "out4",
+            )
+
+
+def test_lean_replay_environment_digest_ignores_machine_env_vars(tmp_path: Path, monkeypatch):
+    goal = LeanGoal("1 + 1 = 2")
+    trace = {"goal": goal.proposition, "tactic": "norm_num", "arguments": [], "subgoals": []}
+
+    with patch("shutil.which", return_value="/usr/bin/lean"), patch("subprocess.run", side_effect=_fake_lean_run()):
+        monkeypatch.setenv("HOME", "/tmp/home-a")
+        monkeypatch.setenv("TMPDIR", "/tmp/tmp-a")
+        first = replay_tactic_trace(
+            goal, trace, project_root=LEAN_PROJECT, artifact_dir=tmp_path / "a",
+        )
+        monkeypatch.setenv("HOME", "/tmp/home-b")
+        monkeypatch.setenv("TMPDIR", "/tmp/tmp-b")
+        second = replay_tactic_trace(
+            goal, trace, project_root=LEAN_PROJECT, artifact_dir=tmp_path / "b",
+        )
+
+    assert first.environment_sha256 == second.environment_sha256
 
     with pytest.raises(ValueError, match="outside the Lean project root"):
         replay_tactic_trace(
