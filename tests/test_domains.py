@@ -132,4 +132,74 @@ def test_nine_eval_protocols_run():
     assert EV.eval_work_reduction(100, 20).metrics["reduction"] == pytest.approx(0.8)
 
 
+def test_fads_rejects_empty_rule_set():
+    from tpps.core.plan import MethodInstance, Plan, StmtNode
+    from tpps.core.stmt import Const, Shape, Stmt, Var
+    from tpps.core.typecheck import check_plan
+    from tpps.domains import rewriting as RW
+
+    plan = Plan("empty-rules")
+    plan.add_stmt(StmtNode("t", Stmt(shape=Shape("Terminates", (Var("R"),), regime="finite-active", sort="RelSpace"))))
+    plan.add_inst(MethodInstance("i", "FiniteActiveDomainSaturation", [], "t"))
+    plan.metadata["mm2_rules"] = ()
+    plan.metadata["active_domain"] = (Const("a"),)
+    plan.metadata["initial_state"] = ()
+    report = check_plan(plan, RW.schema_library())
+    assert not report.ok
+
+
+def test_complex_analysis_structural_checks_regime_cover_and_abduction():
+    from fractions import Fraction
+    from tpps.core.plan import Layer, MethodInstance, Plan, StmtNode
+    from tpps.core.stmt import Shape, Stmt, Var
+    from tpps.core.typecheck import check_plan
+    from tpps.domains import complex_analysis as CA
+    from tpps.reasoning.backward_chain import BackwardChainer
+
+    reg = CA.schema_library()
+
+    # CondTag.S: ContinuousOnCompactBounded accepts Dbar(0,R) and rejects entire
+    p_compact = Plan("compact-ok")
+    p_compact.add_stmt(StmtNode("cont", Stmt(shape=Shape("Continuous", (Var("f"),), regime="Dbar(0,R)", sort="Function"))))
+    p_compact.add_stmt(StmtNode("bnd", Stmt(shape=Shape("Bounded", (Var("f"),), sort="Function"))))
+    p_compact.add_inst(MethodInstance("i", "ContinuousOnCompactBounded", ["cont"], "bnd", layer=Layer.SPECULATIVE))
+    assert check_plan(p_compact, reg).ok
+
+    p_noncompact = Plan("compact-bad")
+    p_noncompact.add_stmt(StmtNode("cont", Stmt(shape=Shape("Continuous", (Var("f"),), regime="entire", sort="Function"))))
+    p_noncompact.add_stmt(StmtNode("bnd", Stmt(shape=Shape("Bounded", (Var("f"),), sort="Function"))))
+    p_noncompact.add_inst(MethodInstance("i", "ContinuousOnCompactBounded", ["cont"], "bnd", layer=Layer.SPECULATIVE))
+    assert not check_plan(p_noncompact, reg).ok
+
+    # 2-element regime-union cover search: C -> Dbar(0,R) U {|z|>=R}
+    chainer = BackwardChainer(reg, regime_covers={"C": ("Dbar(0,R)", "{|z|>=R}")})
+    goal = chainer.search(
+        Shape("Bounded", (Var("g"),), regime="C", sort="Function"),
+        known_heads={"Continuous@Dbar(0,R)", "Polynomial@{|z|>=R}"},
+    )
+    assert goal.is_closed
+    assert goal.alternatives[0].schema_id == "RegimeCover(C)"
+
+    # CircleExhaustion induction + Polynomial-growth Liouville synthesis (stays SPECULATIVE)
+    strat = CA.induce_circle_exhaustion(CA.liouville_plan(), CA.schwarz_plan())
+    assert strat.id == "CircleExhaustion"
+    assert strat.open_slot == "?EstimateMethod"
+    poly_plan = CA.instantiate_circle_exhaustion(strat, "CoefficientEstimate", degree=2)
+    assert poly_plan.stmts["estimate"].layer is Layer.SPECULATIVE
+    assert not check_plan(poly_plan, reg).ok  # CondTag.C domain-calculus remains unverified without an exact checker
+
+    # AuxiliaryDivision abduction carries typed obligations
+    aux_plan = CA.build_auxiliary_division_plan()
+    assert len(aux_plan.transforms) == 1
+    assert any(node.stmt.shape.head == "ZeroOrderGe" for node in aux_plan.stmts.values())
+    assert any(node.stmt.shape.head == "BoundTransfer" for node in aux_plan.stmts.values())
+
+    # Checked counterexample f(z)=1/2 -> FailureCertificate -> barrier recovery
+    assert CA.check_schwarz_counterexample(Fraction(1, 2), eval_point=Fraction(1, 4))["valid_counterexample"]
+    recovery = CA.run_schwarz_with_barrier_recovery(include_origin_zero=False)
+    assert recovery["recovered"] is True
+    assert recovery["barrier"].witness_slot == "f(0)=0"
+    assert "barrier-origin-zero" in recovery["repaired_plan"].stmts
+
+
 import pytest  # noqa: E402

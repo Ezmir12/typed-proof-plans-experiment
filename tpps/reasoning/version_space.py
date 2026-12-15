@@ -12,10 +12,7 @@ from typing import Any
 from tpps.core.plan import Plan
 from tpps.core.schema import Condition, CondTag, MethodSchema, TrustRecord
 from tpps.core.stmt import Shape
-
-
-class SortClashError(ValueError):
-    """Hard sort incompatibility rejected outright."""
+from tpps.reasoning.transform import SortClashError
 
 
 @dataclass

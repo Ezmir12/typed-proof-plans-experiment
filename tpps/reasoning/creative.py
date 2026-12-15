@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from tpps.core.plan import Plan
-from tpps.core.stmt import App, BVar, Binder, Const, Shape, Term, Var, apply_subst, unify_exact
+from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, Role, StmtNode
+from tpps.core.stmt import App, BVar, Binder, Const, Shape, Stmt, Term, Var, apply_subst, unify_exact
+from tpps.reasoning.transform import SortClashError
 
 
 # PLN annotation quarantined from evidence aggregation.
@@ -41,9 +42,174 @@ def _premises_of(schema_id: str) -> list[Shape]:
 # --- Analogy: align + anti-unify + score ---
 
 @dataclass(frozen=True)
+class AlignmentWeights:
+    """Explicit heuristic weights for role-seeded plan alignment."""
+
+    schema_weight: float = 2.0
+    role_weight: float = 1.5
+    shape_weight: float = 1.0
+
+
+@dataclass(frozen=True)
 class Alignment:
     pairs: tuple[tuple[str, str], ...]  # (node_a, node_b)
     score: float = 0.0
+    role_anchors: tuple[tuple[str, str, str], ...] = ()  # (role, node_a, node_b)
+    weights: dict[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PlanLGG:
+    """Typed anti-unification result pairing aligned plans with full-shape witnesses."""
+
+    alignment: Alignment
+    lgg: Shape
+    theta_left: dict[str, Term]
+    theta_right: dict[str, Term]
+
+    def verify_reconstruction(self, left_shape: Shape, right_shape: Shape) -> bool:
+        return (
+            self.lgg.instantiate(self.theta_left) == left_shape
+            and self.lgg.instantiate(self.theta_right) == right_shape
+        )
+
+
+def _primary_target_node(plan: Plan, explicit_id: str | None = None) -> str:
+    if explicit_id is not None:
+        if explicit_id not in plan.stmts:
+            raise KeyError(f"target statement {explicit_id!r} not in plan {plan.id!r}")
+        return explicit_id
+    if not plan.stmts:
+        raise ValueError(f"plan {plan.id!r} has no statements to align")
+    conclusions = {inst.conclusion for inst in plan.insts.values()}
+    premises = {p for inst in plan.insts.values() for p in inst.premises}
+    sinks = [nid for nid in conclusions - premises if nid in plan.stmts]
+    if sinks:
+        return sorted(sinks)[0]
+    return list(plan.stmts.keys())[-1]
+
+
+def align_plans(
+    plan_left: Plan,
+    plan_right: Plan,
+    *,
+    weights: AlignmentWeights | None = None,
+    target_left: str | None = None,
+    target_right: str | None = None,
+) -> PlanLGG:
+    """Align two plans by shared schemas and Plan.roles, then anti-unify their targets."""
+    w = weights or AlignmentWeights()
+    schema_pairs = align_by_schema(plan_left, plan_right).pairs
+
+    roles_right: dict[str, list[str]] = {}
+    for role in plan_right.roles:
+        roles_right.setdefault(role.role_name, []).append(role.object_ref)
+
+    role_anchors: list[tuple[str, str, str]] = []
+    used_right: set[str] = set()
+    for role in plan_left.roles:
+        for cand in roles_right.get(role.role_name, ()):
+            if cand not in used_right:
+                role_anchors.append((role.role_name, role.object_ref, cand))
+                used_right.add(cand)
+                break
+
+    left_tid = _primary_target_node(plan_left, target_left)
+    right_tid = _primary_target_node(plan_right, target_right)
+    left_shape = plan_left.stmts[left_tid].stmt.shape
+    right_shape = plan_right.stmts[right_tid].stmt.shape
+
+    lgg, theta_left, theta_right = anti_unify_shapes(left_shape, right_shape)
+
+    all_pairs = tuple(dict.fromkeys(
+        list(schema_pairs)
+        + [(la, rb) for _, la, rb in role_anchors]
+        + [(left_tid, right_tid)]
+    ))
+    score = (
+        len(schema_pairs) * w.schema_weight
+        + len(role_anchors) * w.role_weight
+        + w.shape_weight
+    )
+    alignment = Alignment(
+        pairs=all_pairs,
+        score=score,
+        role_anchors=tuple(role_anchors),
+        weights={
+            "schema_weight": w.schema_weight,
+            "role_weight": w.role_weight,
+            "shape_weight": w.shape_weight,
+        },
+    )
+    return PlanLGG(
+        alignment=alignment,
+        lgg=lgg,
+        theta_left=theta_left,
+        theta_right=theta_right,
+    )
+
+
+@dataclass(frozen=True)
+class MergedPlan:
+    """Result of a typed merge with conflict obligations."""
+
+    plan: Plan
+    obligations: tuple[Shape, ...]
+    aligned_pairs: tuple[tuple[str, str], ...]
+
+
+def merge_plans(
+    plan_left: Plan,
+    plan_right: Plan,
+    alignment: Alignment | PlanLGG,
+) -> MergedPlan:
+    """Typed merge of two aligned plans; sort clashes raise SortClashError and
+    regime/constraint mismatches emit LawHolds obligations."""
+    aln = alignment.alignment if isinstance(alignment, PlanLGG) else alignment
+    merged = Plan(f"merged-{plan_left.id}-{plan_right.id}")
+    obligations: list[Shape] = []
+
+    for left_id, right_id in aln.pairs:
+        left_node = plan_left.stmts.get(left_id)
+        right_node = plan_right.stmts.get(right_id)
+        if left_node is None or right_node is None:
+            continue
+        ls, rs = left_node.stmt.shape, right_node.stmt.shape
+        if ls.sort and rs.sort and ls.sort != rs.sort:
+            raise SortClashError(
+                f"hard sort clash on aligned pair ({left_id!r}, {right_id!r}): "
+                f"{ls.sort!r} vs {rs.sort!r}"
+            )
+        if ls.regime != rs.regime or ls != rs:
+            obligations.append(Shape(
+                "LawHolds",
+                (Const(left_id), Const(right_id)),
+                sort="Prop",
+                regime="blend",
+            ))
+
+    for prefix, src in (("left", plan_left), ("right", plan_right)):
+        for nid, node in src.stmts.items():
+            merged.add_stmt(StmtNode(
+                f"{prefix}:{nid}",
+                node.stmt,
+                layer=Layer.SPECULATIVE,
+                provenance=node.provenance,
+            ))
+        for role in src.roles:
+            merged.roles.append(Role(f"{prefix}:{role.object_ref}", role.role_name, role.annotation))
+
+    for idx, obl in enumerate(obligations):
+        merged.add_stmt(StmtNode(
+            f"merge-obl-{idx}",
+            Stmt(shape=obl),
+            layer=Layer.SPECULATIVE,
+        ))
+    return MergedPlan(
+        plan=merged,
+        obligations=tuple(obligations),
+        aligned_pairs=aln.pairs,
+    )
 
 
 def align_by_schema(plan_a: Plan, plan_b: Plan) -> Alignment:

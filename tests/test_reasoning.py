@@ -230,3 +230,147 @@ def test_version_space_candidate_specific_refinement():
     assert "candidate-lpo" in vs.candidates
     assert vs.candidates["candidate-lpo"] == s2
 
+
+def _saturation_plan_from_rules(plan_id: str, rule_tag: str, rules, active_domain, initial_state) -> Plan:
+    from tpps.core.plan import Role
+
+    p = Plan(plan_id)
+    p.add_stmt(StmtNode(
+        "target",
+        Stmt(shape=Shape("Terminates", (Const(rule_tag),), regime="finite-active", sort="RelSpace")),
+    ))
+    p.roles.append(Role("target", "RankingFunction"))
+    p.metadata["mm2_rules"] = rules
+    p.metadata["active_domain"] = tuple(active_domain)
+    p.metadata["initial_state"] = tuple(initial_state)
+    return p
+
+
+def test_role_seeded_alignment_merge_and_computed_induction():
+    from tpps.core.schema import TrustStatus
+    from tpps.core.stmt import Const
+    from tpps.domains import rewriting as RW
+    from tpps.reasoning.creative import Alignment, align_plans, merge_plans
+    from tpps.reasoning.induce import (
+        InducedSchema,
+        InformativeFailure,
+        LibraryLemma,
+        complete_via_library_lemma,
+        refine_deletion_failure,
+    )
+    from tpps.reasoning.transform import SortClashError
+
+    taint_rules = RW.taint_saturation_rules()
+    tc_rules = RW.transitive_closure_rules()
+    held_out_rules = RW.two_hop_reachability_rules()
+
+    taint_trace = RW.run_mm2_to_saturation(
+        (Shape("ClaimStatus", (Const("p1"), Const("c1"), Const("refuted"))),
+         Shape("DependsOn", (Const("p1"), Const("c2"), Const("c1")))),
+        taint_rules,
+    )
+    tc_trace = RW.run_mm2_to_saturation(
+        (Shape("Edge", (Const("n1"), Const("n2"))),
+         Shape("Edge", (Const("n2"), Const("n3")))),
+        tc_rules,
+    )
+    held_out_trace = RW.run_mm2_to_saturation(
+        (Shape("Link", (Const("u1"), Const("u2"))),
+         Shape("Link", (Const("u2"), Const("u3")))),
+        held_out_rules,
+    )
+    assert len(taint_trace) >= 2 and len(tc_trace) >= 2 and len(held_out_trace) >= 2
+
+    p_taint = _saturation_plan_from_rules(
+        "taint-sat", "R_taint", taint_rules,
+        (Const("p1"), Const("c1"), Const("c2"), Const("refuted")),
+        taint_trace[0],
+    )
+    p_tc = _saturation_plan_from_rules(
+        "tc-sat", "R_tc", tc_rules,
+        (Const("n1"), Const("n2"), Const("n3")),
+        tc_trace[0],
+    )
+    p_held = _saturation_plan_from_rules(
+        "held-out-sat", "R_held", held_out_rules,
+        (Const("u1"), Const("u2"), Const("u3")),
+        held_out_trace[0],
+    )
+
+    lemma = LibraryLemma(
+        id="FiniteActiveDomainSaturation",
+        schema_ref="FiniteActiveDomainSaturation",
+        required_conditions=("finite", "headed-antecedents", "extensional-antecedents",
+                             "flat-consequents", "ext-range-restricted", "no-remove"),
+        conclusion_template=Shape("Terminates", (Var("R"),), regime="finite-active", sort="RelSpace"),
+    )
+
+    for left, right in ((p_taint, p_tc), (p_tc, p_held)):
+        plan_lgg = align_plans(left, right)
+        assert plan_lgg.alignment.role_anchors
+        assert plan_lgg.verify_reconstruction(
+            left.stmts["target"].stmt.shape,
+            right.stmts["target"].stmt.shape,
+        )
+        merged = merge_plans(left, right, plan_lgg)
+        assert any(o.head == "LawHolds" for o in merged.obligations)
+
+        induced = complete_via_library_lemma(plan_lgg, left, right, lemma)
+        assert isinstance(induced, InducedSchema)
+        assert induced.schema.trust.status is TrustStatus.CANDIDATE
+
+    # Deletion rules fail FADS at no-remove and refine to OneWayDeleteSaturation
+    del_rules = RW.one_way_delete_rules()
+    del_init = (Shape("LeaseActive", (Const("p1"), Const("l1"))),)
+    del_dom = (Const("p1"), Const("l1"))
+    p_del = _saturation_plan_from_rules("del-sat", "R_del", del_rules, del_dom, del_init)
+
+    failure = complete_via_library_lemma(align_plans(p_taint, p_del), p_taint, p_del, lemma)
+    assert isinstance(failure, InformativeFailure)
+    assert failure.failed_condition == "no-remove"
+    refined_plan, refined_report = refine_deletion_failure(failure, p_del)
+    assert refined_report.ok, refined_report.diagnostic
+    assert refined_plan.insts["refined-one-way-delete"].schema_ref == "OneWayDeleteSaturation"
+
+    # Hard sort clash is rejected by merge_plans
+    p_other_sort = Plan("other-sort")
+    p_other_sort.add_stmt(StmtNode(
+        "target",
+        Stmt(shape=Shape("Terminates", (Const("R_other"),), regime="finite-active", sort="TRS")),
+    ))
+    with pytest.raises(SortClashError):
+        merge_plans(p_taint, p_other_sort, Alignment(pairs=(("target", "target"),)))
+
+
+def test_rewriting_deferred_structural_validators_reject_invalid_inputs():
+    from tpps.core.plan import MethodInstance
+    from tpps.core.stmt import App, Const
+    from tpps.core.typecheck import check_plan
+    from tpps.domains import rewriting as RW
+
+    reg = RW.schema_library()
+
+    # ToyamaModularity rejects identical/overlapping TRS signatures
+    p_toyama = Plan("toyama-overlap")
+    p_toyama.add_stmt(StmtNode("p0", Stmt(shape=Shape("Terminates", (Var("R1"),), sort="TRS"))))
+    p_toyama.add_stmt(StmtNode("p1", Stmt(shape=Shape("Terminates", (Var("R1"),), sort="TRS"))))
+    p_toyama.add_stmt(StmtNode("c", Stmt(shape=Shape("Terminates", (App("Union", (Var("R1"), Var("R1"))),), sort="TRS"))))
+    p_toyama.add_inst(MethodInstance("i", "ToyamaModularity", ["p0", "p1"], "c"))
+    assert not check_plan(p_toyama, reg).ok
+
+    # StructuralInduction rejects non-Miller motive (non-Var argument)
+    p_ind = Plan("ind-non-miller")
+    p_ind.add_stmt(StmtNode("p0", Stmt(shape=Shape("Preserves", (Var("f"),), sort="TRS"))))
+    p_ind.add_stmt(StmtNode("c", Stmt(shape=Shape("Preserves", (Const("c0"),), sort="TRS"))))
+    p_ind.add_inst(MethodInstance("i", "StructuralInduction", ["p0"], "c"))
+    assert not check_plan(p_ind, reg).ok
+
+    # ConfluenceToStrategyEquiv rejects empty rules metadata
+    p_conf = Plan("conf-empty-rules")
+    p_conf.add_stmt(StmtNode("p0", Stmt(shape=Shape("Confluent", (Var("R"),), sort="TRS"))))
+    p_conf.add_stmt(StmtNode("c", Stmt(shape=Shape("Equiv", (Var("R"),), sort="TRS"))))
+    p_conf.add_stmt(StmtNode("o0", Stmt(shape=Shape("EquivMultiset", (), sort="TRS"))))
+    p_conf.add_inst(MethodInstance("i", "ConfluenceToStrategyEquiv", ["p0"], "c", obligations=["o0"]))
+    p_conf.metadata["mm2_rules"] = ()
+    assert not check_plan(p_conf, reg).ok
+

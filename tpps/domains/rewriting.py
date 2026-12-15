@@ -51,6 +51,53 @@ def sort_library() -> SortRegistry:
     return reg
 
 
+def _check_disjoint_signature(ctx: dict) -> bool:
+    rules = ctx.get("rules")
+    if isinstance(rules, (list, tuple)) and len(rules) == 2 and all(
+        isinstance(part, (list, tuple)) for part in rules
+    ):
+        left_heads = {
+            _item_head(item)
+            for rule in rules[0]
+            for item in (*rule.antecedents_ext, *rule.consequents, *rule.remove_template)
+        }
+        right_heads = {
+            _item_head(item)
+            for rule in rules[1]
+            for item in (*rule.antecedents_ext, *rule.consequents, *rule.remove_template)
+        }
+        left_heads.discard(None)
+        right_heads.discard(None)
+        return bool(left_heads) and bool(right_heads) and left_heads.isdisjoint(right_heads)
+    premises = ctx.get("premises", ())
+    return (
+        len(premises) == 2
+        and all(isinstance(p, Stmt) and p.shape.head == "Terminates" for p in premises)
+        and premises[0].shape.args != premises[1].shape.args
+    )
+
+
+def _check_motive_miller_pattern(ctx: dict) -> bool:
+    concl = ctx.get("conclusion")
+    if not isinstance(concl, Shape) or not concl.args:
+        return False
+    seen: set[str] = set()
+    for arg in concl.args:
+        if not isinstance(arg, Var) or arg.name in seen:
+            return False
+        seen.add(arg.name)
+    return True
+
+
+def _check_strategy_independent(ctx: dict) -> bool:
+    if not _has_premise_head(ctx, "Confluent"):
+        return False
+    rules = ctx.get("rules")
+    if rules is not None:
+        return check_finite(rules) and len(rules) > 0
+    return True
+
+
 def _schema(sid: str, prems: list[str], concl: str,
             conds: list[tuple[CondTag, str]] | None = None,
             obls: list[str] | None = None, soundness: str = "") -> MethodSchema:
@@ -58,6 +105,9 @@ def _schema(sid: str, prems: list[str], concl: str,
         "critical-pairs-joinable": lambda ctx: _has_premise_head(ctx, "Joinable"),
         "terminating": lambda ctx: _has_premise_head(ctx, "Terminates"),
         "simulation": lambda ctx: _has_premise_head(ctx, "Simulation"),
+        "disjoint-signature": _check_disjoint_signature,
+        "motive-miller-pattern": _check_motive_miller_pattern,
+        "strategy-independent": _check_strategy_independent,
     }
     return MethodSchema(
         id=sid,
@@ -123,8 +173,19 @@ def schema_library() -> SchemaRegistry:
     reg.register(_schema("Orthogonal", ["Orthogonal"], "Confluent",
                          [(CondTag.C, "no-overlap")]))
     reg.register(_schema("ParallelClosed", ["ParallelClosed"], "Confluent"))
-    reg.register(_schema("ToyamaModularity", ["Terminates", "Terminates"], "Terminates",
-                         [(CondTag.S, "disjoint-signature")]))
+    reg.register(MethodSchema(
+        id="ToyamaModularity",
+        premises=[
+            Shape("Terminates", (Var("R1"),), sort="TRS"),
+            Shape("Terminates", (Var("R2"),), sort="TRS"),
+        ],
+        conclusion=Shape("Terminates", (App("Union", (Var("R1"), Var("R2"))),), sort="TRS"),
+        conditions=[Condition(CondTag.S, "disjoint-signature")],
+        checker=lambda ctx: True,
+        condition_checkers={"disjoint-signature": _check_disjoint_signature},
+        elaborator="elab-ToyamaModularity",
+        soundness_theorem="Sound-ToyamaModularity",
+    ))
     reg.register(_schema("StructuralInduction", ["Preserves"], "Preserves",
                          [(CondTag.S, "motive-miller-pattern")]))
     reg.register(_schema("SimulationSoundness", ["Simulation"], "Sound",
@@ -380,7 +441,7 @@ def _fads_structural_checker(ctx: dict) -> bool:
     rules = ctx.get("rules")
     active_domain = ctx.get("active_domain")
     initial_state = ctx.get("initial_state")
-    if not _finite_initial_data(active_domain, initial_state, rules):
+    if not rules or not _finite_initial_data(active_domain, initial_state, rules):
         return False
     req = ("finite", "headed-antecedents", "extensional-antecedents",
            "flat-consequents", "ext-range-restricted", "no-remove")
@@ -399,7 +460,7 @@ def _mm2_condition_checkers(*, require_initial_state: bool = False):
     def check_condition(name: str, ctx: dict) -> bool:
         rules = ctx.get("rules")
         if name == "finite":
-            if not check_finite(rules):
+            if not check_finite(rules) or (require_initial_state and not rules):
                 return False
             return (
                 not require_initial_state
@@ -407,10 +468,10 @@ def _mm2_condition_checkers(*, require_initial_state: bool = False):
                     ctx.get("active_domain"), ctx.get("initial_state"), rules)
             )
         if name == "lexicographic-measure":
-            return check_one_way_delete_measure(
+            return check_one_way_delete_transition_decrease(
                 ctx.get("rules"),
-                ctx.get("active_domain"),
                 ctx.get("initial_state"),
+                ctx.get("active_domain"),
             )
         if name == "one-way-delete":
             return check_one_way_delete_measure(
@@ -628,6 +689,127 @@ def plan_c_rules() -> list[MM2Rule]:
             remove_template=(),
         ),
     ]
+
+
+def taint_saturation_rules() -> list[MM2Rule]:
+    """Taint propagation rules: refuted claims taint all transitive dependents."""
+    return plan_a_rules()
+
+
+def transitive_closure_rules() -> list[MM2Rule]:
+    """Transitive dependency closure rules."""
+    x, y, z = Var("x"), Var("y"), Var("z")
+    return [
+        MM2Rule(
+            id="tc-base",
+            antecedents_ext=(Shape("Edge", (x, y)),),
+            consequents=(Shape("Reach", (x, y)),),
+        ),
+        MM2Rule(
+            id="tc-step",
+            antecedents_ext=(Shape("Reach", (x, y)), Shape("Edge", (y, z))),
+            consequents=(Shape("Reach", (x, z)),),
+        ),
+    ]
+
+
+def two_hop_reachability_rules() -> list[MM2Rule]:
+    """Independently authored held-out rule pair: symmetric 2-hop graph closure."""
+    u, v, w = Var("u"), Var("v"), Var("w")
+    return [
+        MM2Rule(
+            id="sym-edge",
+            antecedents_ext=(Shape("Link", (u, v)),),
+            consequents=(Shape("Connected", (u, v)), Shape("Connected", (v, u))),
+        ),
+        MM2Rule(
+            id="two-hop",
+            antecedents_ext=(Shape("Connected", (u, v)), Shape("Connected", (v, w))),
+            consequents=(Shape("Connected", (u, w)),),
+        ),
+    ]
+
+
+def one_way_delete_rules() -> list[MM2Rule]:
+    """One-way deletion rules: consumes active leases while emitting closed records."""
+    p, l = Var("p"), Var("l")
+    return [
+        MM2Rule(
+            id="retire-lease",
+            antecedents_ext=(Shape("LeaseActive", (p, l)),),
+            consequents=(Shape("LeaseClosed", (p, l)),),
+            remove_template=(Shape("LeaseActive", (p, l)),),
+        ),
+    ]
+
+
+def run_mm2_to_saturation(
+    initial_state: Sequence[Shape] | frozenset,
+    rules: Sequence[MM2Rule],
+    *,
+    active_domain: Sequence[Const] | None = None,
+) -> tuple[frozenset, ...]:
+    """Execute an MM2 rule set over a finite initial state until saturation."""
+    if not check_finite(rules) or not rules:
+        raise ValueError("MM2 execution requires a non-empty valid rule set")
+    state = frozenset(initial_state)
+    constants = set().union(*(_item_constants(fact) for fact in state))
+    for rule in rules:
+        for item in (*rule.antecedents_ext, *rule.consequents, *rule.remove_template):
+            constants |= _item_constants(item)
+    if active_domain is not None:
+        constants |= set(active_domain)
+    domain_size = max(1, len(constants))
+    bound = (domain_size ** 3) * max(1, len(rules)) * 2
+
+    states = [state]
+    for _ in range(bound + 1):
+        next_facts = set(state)
+        removed_facts = set()
+        for rule in rules:
+            for theta, nxt in match_and_step(state, rule):
+                for rem in rule.remove_template:
+                    removed_facts.add(_apply_subst_item(rem, theta))
+                next_facts |= set(nxt)
+        next_state = frozenset(next_facts - removed_facts)
+        if next_state == state:
+            return tuple(states)
+        state = next_state
+        states.append(state)
+    raise RuntimeError(f"MM2 saturation exceeded finite ground-instance bound ({bound})")
+
+
+def check_one_way_delete_transition_decrease(
+    rules: Sequence[MM2Rule],
+    initial_state: Sequence[Shape] | frozenset,
+    active_domain: Sequence[Const],
+) -> bool:
+    """Verify structural measure conditions AND strict lexicographic decrease on every transition."""
+    if not check_one_way_delete_measure(rules, active_domain, initial_state):
+        return False
+    rem_heads = {
+        _item_head(rem)
+        for rule in rules
+        for rem in rule.remove_template
+        if _item_head(rem) is not None
+    }
+    state = frozenset(initial_state)
+    seen: set[frozenset] = {state}
+    frontier = [state]
+    while frontier:
+        cur = frontier.pop()
+        cur_rem = sum(1 for fact in cur if _item_head(fact) in rem_heads)
+        for rule in rules:
+            for _theta, nxt in match_and_step(cur, rule):
+                nxt_rem = sum(1 for fact in nxt if _item_head(fact) in rem_heads)
+                if nxt_rem > cur_rem:
+                    return False
+                if nxt_rem == cur_rem and len(nxt) <= len(cur):
+                    return False
+                if nxt not in seen:
+                    seen.add(nxt)
+                    frontier.append(nxt)
+    return True
 
 
 def match_and_step(state: frozenset, rule: MM2Rule) -> list[tuple[dict, frozenset]]:
