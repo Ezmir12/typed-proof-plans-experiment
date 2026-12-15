@@ -157,3 +157,128 @@ def test_eval_negative_transfer_blocks_all_false_analogies():
     assert evaluation_report.passed
     assert evaluation_report.metrics["blocked_rate"] == 1.0
 
+
+def test_render_or_alternatives_textbook_folding_and_reextract():
+    from tpps.adapters.render import Register, deterministic_reextract, render
+    from tpps.core.evidence import Certified, Evidence
+    from tpps.core.plan import MethodInstance, Plan, StmtNode
+    from tpps.core.stmt import Shape, Stmt, Var
+
+    plan = Plan("or-render")
+    plan.add_stmt(StmtNode("p1", Stmt(shape=Shape("Prem", (Var("x"),))),
+                           evidence=Evidence(certified=Certified.CERTIFIED)))
+    plan.add_stmt(StmtNode("c", Stmt(shape=Shape("Goal", (Var("x"),))),
+                           evidence=Evidence(certified=Certified.CERTIFIED)))
+    plan.add_inst(MethodInstance("i1", "MethodA", ["p1"], "c"))
+    plan.add_inst(MethodInstance("i2", "MethodB", ["p1"], "c"))
+
+    text = render(plan, "c", Evidence(certified=Certified.CERTIFIED), Register.TEXTBOOK)
+    assert "Alternatively, MethodB derives Goal" in text
+    lint = deterministic_reextract(text, plan)
+    assert lint["structural_roundtrip_consistency"] == 1.0
+
+
+def test_computed_evaluations_and_llm_hole_boundaries():
+    import json
+    from tpps.adapters.llm import LlmClient
+    from tpps.adapters.llm_extract import draft_method_description, elaborate_typed_hole
+    from tpps.core.evidence import Formal
+    from tpps.core.plan import Layer, Plan, StmtNode
+    from tpps.core.schema import TrustStatus
+    from tpps.core.stmt import Const, Shape, Stmt, Var
+    from tpps.domains import complex_analysis as CA, rewriting as RW
+    from tpps.eval.runners import (
+        HUMAN_EVALUATION_TAGS,
+        SearchCounter,
+        compute_auxiliary_synthesis_from_plans,
+        compute_drift_detection_from_plans,
+        compute_induction_ablation,
+        residual_wellformedness,
+        run_auxiliary_synthesis_eval,
+        run_drift_detection_eval,
+        run_induction_ablation_eval,
+        run_work_reduction_eval,
+    )
+    from tpps.reasoning.backward_chain import TypedResidual, classify_residual
+    from tpps.reasoning.induce import LibraryLemma
+
+    # SearchCounter + computed ablation on real rewriting plans (including held-out pair)
+    counter = SearchCounter()
+    counter.record_before(20)
+    counter.record_after(4)
+    assert run_work_reduction_eval(counter.steps_before, counter.steps_after).passed
+
+    def _sat_plan(pid: str, tag: str, rules, active_domain, initial_state) -> Plan:
+        p = Plan(pid)
+        p.add_stmt(StmtNode("t", Stmt(shape=Shape("Terminates", (Const(tag),), regime="finite-active", sort="RelSpace"))))
+        p.metadata["mm2_rules"] = rules
+        p.metadata["active_domain"] = active_domain
+        p.metadata["initial_state"] = initial_state
+        return p
+
+    lemma = LibraryLemma(
+        id="FADS",
+        schema_ref="FiniteActiveDomainSaturation",
+        required_conditions=("finite", "headed-antecedents", "extensional-antecedents",
+                             "flat-consequents", "ext-range-restricted", "no-remove"),
+        conclusion_template=Shape("Terminates", (Var("R"),), regime="finite-active", sort="RelSpace"),
+    )
+    p1 = _sat_plan(
+        "p1", "R1", RW.taint_saturation_rules(),
+        (Const("p1"), Const("c1"), Const("c2"), Const("refuted")),
+        (Shape("ClaimStatus", (Const("p1"), Const("c1"), Const("refuted"))),),
+    )
+    p2 = _sat_plan(
+        "p2", "R2", RW.transitive_closure_rules(),
+        (Const("n1"), Const("n2"), Const("n3")),
+        (Shape("Edge", (Const("n1"), Const("n2"))),),
+    )
+    p3 = _sat_plan(
+        "p3", "R3", RW.two_hop_reachability_rules(),
+        (Const("u1"), Const("u2"), Const("u3")),
+        (Shape("Link", (Const("u1"), Const("u2"))),),
+    )
+    ablation = compute_induction_ablation([(p1, p2, lemma), (p2, p3, lemma)])
+    assert run_induction_ablation_eval(ablation).passed
+
+    # Computed drift & auxiliary synthesis from actual Plan objects
+    drift_records = compute_drift_detection_from_plans([RW.strategy_independence_cast_plan()])
+    assert run_drift_detection_eval(drift_records).passed
+    aux_records = compute_auxiliary_synthesis_from_plans([CA.build_auxiliary_division_plan()])
+    assert run_auxiliary_synthesis_eval(aux_records).passed
+
+    # Structural residual classification + human tags
+    r = TypedResidual(Shape("G", ()), origin_schema="cycle")
+    assert classify_residual(TypedResidual(r.shape, r.origin_schema, critic_class="bad decomposition")) == "bad decomposition"
+    assert residual_wellformedness([TypedResidual(Shape("G", ()), "cycle", critic_class="bad decomposition")]) == 1.0
+    assert HUMAN_EVALUATION_TAGS["naturalness"] == "human-rating-required"
+
+    # Offline LLM elaborate & draft_method boundaries
+    class _StubLlm(LlmClient):
+        def extract(self, prose: str) -> str:
+            return "{}"
+
+        def elaborate(self, typed_hole: str) -> str:
+            return json.dumps({"head": "ZeroOrderGe", "sort": "Prop", "sketch": "g := f/h"})
+
+        def draft_method(self, examples: str) -> str:
+            return "Saturation over finite active domain."
+
+    class _BadLlm(_StubLlm):
+        def elaborate(self, typed_hole: str) -> str:
+            return "not-json"
+
+    stub = _StubLlm()
+    target_plan = Plan("hole-test")
+    hole_node = elaborate_typed_hole(stub, Shape("Hole", (Var("f"),)), target_plan)
+    assert hole_node.layer is Layer.SPECULATIVE
+    assert hole_node.evidence.formal is Formal.NONE
+    with pytest.raises(ValueError, match="rejected by typecheck"):
+        elaborate_typed_hole(_BadLlm(), Shape("Hole", (Var("f"),)), target_plan)
+
+    strat = CA.circle_exhaustion_strategy()
+    desc = draft_method_description(stub, strat)
+    assert "Saturation" in desc
+    assert p1.stmts["t"].evidence.formal is Formal.NONE
+    assert TrustStatus.CANDIDATE.value == "candidate"
+

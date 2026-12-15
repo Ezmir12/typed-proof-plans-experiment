@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from enum import Enum
 
-from tpps.core.evidence import Evidence, is_closed
+from tpps.core.evidence import Certified, Empirical, Evidence, Formal, is_closed
 from tpps.core.plan import Layer, Plan
 
 
@@ -94,6 +94,8 @@ def render(plan: Plan, target: str, requirement: Evidence,
                 lines.append(f"Hence {head}{regime}, a contradiction.")
             else:
                 lines.append(f"We show {head}{regime}.")
+            for alt in producers[1:]:
+                lines.append(f"Alternatively, {alt.schema_ref} derives {head}{regime}.")
             continue
 
         if head == "Witness":
@@ -122,6 +124,14 @@ def render(plan: Plan, target: str, requirement: Evidence,
             lines.append(f"It remains to show that {node_id}{regime}{evidence_tag}.")
             continue
 
+        # Counter-evidence / barrier hypothesis prose
+        if node.counter_evidence.empirical != Empirical.NONE or node.counter_evidence.formal != Formal.NONE:
+            lines.append(f"Refuted by counterexample for {head}{regime}.")
+            continue
+        if node_id.startswith("barrier-"):
+            lines.append(f"Barrier hypothesis required: {head}{regime}.")
+            continue
+
         # Schema-driven or transform-driven discourse templates
         incoming_transforms = [tr for tr in plan.transforms if tr.target == node_id]
         schema_identifier = ""
@@ -143,12 +153,17 @@ def render(plan: Plan, target: str, requirement: Evidence,
             lines.append(f"Fix an arbitrary parameter for {head}{regime}.")
             continue
 
-        if register is Register.ANNOTATED:
+        if register is Register.TEXTBOOK and node.evidence.certified != Certified.NONE and producers:
+            lines.append(f"By {producers[0].schema_ref}, {head}{regime} holds.")
+        elif register is Register.ANNOTATED:
             formatted_tag = _evidence_tag(node.evidence, requirement)
             extra_annotation = f" {formatted_tag}" if formatted_tag else ""
             lines.append(f"Since {head}{regime} holds{extra_annotation}, we proceed.")
         else:
             lines.append(f"Since {head}{regime} holds, we proceed.")
+
+        for alt in producers[1:]:
+            lines.append(f"Alternatively, {alt.schema_ref} derives {head}{regime}.")
 
     return "\n".join(lines)
 
@@ -168,6 +183,24 @@ def lint_rendered(text: str, plan: Plan) -> list[str]:
         if n.stmt.regime and n.stmt.regime not in text:
             flags.append(f"regime {n.stmt.regime!r} dropped at {n.id}")
     return flags
+
+
+def deterministic_reextract(text: str, plan: Plan) -> dict[str, object]:
+    """Structural round-trip lint checking rendered prose preserves plan structure."""
+    issues = lint_rendered(text, plan)
+    checks = 1
+    passed = 1 if not issues else 0
+    has_or = any(len(plan.producers(nid)) > 1 for nid in plan.stmts)
+    if has_or:
+        checks += 1
+        if "alternatively" in text.lower():
+            passed += 1
+        else:
+            issues.append("or-alternative-elided")
+    return {
+        "structural_roundtrip_consistency": passed / checks,
+        "issues": issues,
+    }
 
 
 def smooth_with_llm(text: str, llm_fn, plan: Plan,

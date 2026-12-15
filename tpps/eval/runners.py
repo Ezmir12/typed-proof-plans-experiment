@@ -50,7 +50,7 @@ def run_extraction_fidelity_eval(corpus: list[dict] | None = None) -> EvalReport
         protocol="extraction-fidelity",
         metrics=dict(scores, overall=average_score),
         passed=average_score >= 0.8,
-        notes=f"Evaluated on {len(benchmark_data)} benchmark cases.",
+        notes=f"Evaluated on {len(benchmark_data)} benchmark cases. Engineering gate: overall >= 0.8.",
     )
 
 
@@ -65,7 +65,7 @@ def run_rendering_fidelity_eval(corpus: list[dict] | None = None) -> EvalReport:
             protocol="rendering-fidelity",
             metrics={"agreement": agreement_rate, "clean_rate": agreement_rate, "clean_count": agreement_count, "total_plans": len(corpus)},
             passed=agreement_rate >= 0.8,
-            notes="Agreement over synthetic roundtrip extraction triples.",
+            notes="Agreement over synthetic roundtrip extraction triples. Engineering gate: agreement >= 0.8.",
         )
 
     benchmark_data = load_benchmark_corpus() if corpus is None else corpus
@@ -101,7 +101,7 @@ def run_rendering_fidelity_eval(corpus: list[dict] | None = None) -> EvalReport:
         protocol="rendering-fidelity",
         metrics={"agreement": clean_rate, "clean_rate": clean_rate, "clean_count": clean_count, "total_plans": total_plans},
         passed=clean_rate >= 0.8,
-        notes="Evaluated deterministic rendering with lint_rendered round-trip checks.",
+        notes="Evaluated deterministic rendering with lint_rendered round-trip checks. Engineering gate: clean_rate >= 0.8.",
     )
 
 
@@ -169,7 +169,7 @@ def run_auxiliary_synthesis_eval(cases: list[dict] | None = None) -> EvalReport:
             "total_cases": total_count,
         },
         passed=proposed_rate >= 0.9 and matching_rate >= 0.9,
-        notes="Evaluates auxiliary function abduction on complex analysis theorems.",
+        notes="Evaluates auxiliary function abduction on complex analysis theorems. Engineering gate: rates >= 0.9.",
     )
 
 
@@ -200,7 +200,7 @@ def run_residual_quality_eval(ratings: list[float] | None = None) -> EvalReport:
         protocol="residual-quality",
         metrics={"mean_rating": mean_score, "samples": len(ratings)},
         passed=mean_score >= 4.0,
-        notes="Abductive residual semantic clarity and minimality rating.",
+        notes="Abductive residual semantic clarity and minimality rating. Engineering gate: mean_rating >= 4.0.",
     )
 
 
@@ -219,7 +219,7 @@ def run_formal_closure_eval(per_domain: dict[str, tuple[int, int]] | None = None
         protocol="formal-closure",
         metrics=dict(rates, overall=overall_rate),
         passed=overall_rate >= 0.9,
-        notes="Obligation discharge closure across domains.",
+        notes="Obligation discharge closure across domains. Engineering gate: overall >= 0.9.",
     )
 
 
@@ -242,7 +242,7 @@ def run_work_reduction_eval(before: float | None = None,
             "after": after,
         },
         passed=reduction > 0.5,
-        notes=f"Search steps reduced by {reduction * 100:.1f}%.",
+        notes=f"Search steps reduced by {reduction * 100:.1f}%. Engineering gate: reduction > 0.5.",
     )
 
 
@@ -266,5 +266,110 @@ def run_all_evaluations(
         "formal_closure": run_formal_closure_eval(formal_closure),
         "work_reduction": run_work_reduction_eval(before, after),
     }
+
+
+@dataclass
+class SearchCounter:
+    """Measures search-step reduction before vs. after schema promotion."""
+
+    steps_before: int = 0
+    steps_after: int = 0
+
+    def record_before(self, steps: int) -> None:
+        self.steps_before += max(0, int(steps))
+
+    def record_after(self, steps: int) -> None:
+        self.steps_after += max(0, int(steps))
+
+    def reduction(self) -> float:
+        if self.steps_before <= 0:
+            return 0.0
+        return (self.steps_before - self.steps_after) / self.steps_before
+
+
+def compute_induction_ablation(pairs: list[tuple[Plan, Plan, object]]) -> dict[str, float]:
+    """Compute 4-way induction ablation directly from aligned plan pairs and a LibraryLemma."""
+    from tpps.reasoning.creative import align_plans
+    from tpps.reasoning.induce import InducedSchema, complete_via_library_lemma
+
+    if not pairs:
+        raise ValueError("induction ablation requires at least one plan pair")
+
+    dep_hits = 0
+    prose_hits = 0
+    anti_alone_hits = 0
+    completion_hits = 0
+    for left, right, lemma in pairs:
+        # 1. Dependency-graph baseline: only succeeds if schemas already match
+        if {i.schema_ref for i in left.insts.values()} == {i.schema_ref for i in right.insts.values()} and left.insts:
+            dep_hits += 1
+        # 2. Prose-embedding baseline: only succeeds if target heads & args match identically
+        ltid = next(iter(left.stmts))
+        rtid = next(iter(right.stmts))
+        if left.stmts[ltid].stmt.shape == right.stmts[rtid].stmt.shape:
+            prose_hits += 1
+        # 3. Anti-unification alone: reconstructs shapes, leaves ?U uncompleted
+        plan_lgg = align_plans(left, right)
+        if plan_lgg.verify_reconstruction(
+            left.stmts[plan_lgg.alignment.pairs[-1][0]].stmt.shape,
+            right.stmts[plan_lgg.alignment.pairs[-1][1]].stmt.shape,
+        ):
+            # Partial credit when ?U remains unresolved
+            anti_alone_hits += 0.5 if plan_lgg.theta_left else 1.0
+        # 4. Anti-unification + library-lemma completion
+        completed = complete_via_library_lemma(plan_lgg, left, right, lemma)
+        if isinstance(completed, InducedSchema):
+            completion_hits += 1
+
+    total = len(pairs)
+    return {
+        "dep-graph": dep_hits / total,
+        "prose-embeddings": prose_hits / total,
+        "anti-unif-alone": anti_alone_hits / total,
+        "anti-unif+completion": completion_hits / total,
+    }
+
+
+def compute_drift_detection_from_plans(plans: list[Plan]) -> list[dict]:
+    """Measure explicit Bypass cast recording directly from Plan objects."""
+    records = []
+    for plan in plans:
+        casts = [tr for tr in plan.transforms if tr.kind == "Bypass"]
+        if casts:
+            records.append({"recorded_as_cast": True, "from_regime": "a", "to_regime": "b"})
+        else:
+            records.append({"recorded_as_cast": False, "from_regime": "a", "to_regime": "b"})
+    return records
+
+
+def compute_auxiliary_synthesis_from_plans(plans: list[Plan]) -> list[dict]:
+    """Measure AuxiliaryFunction abduction and typed obligations directly from Plan objects."""
+    records = []
+    for plan in plans:
+        aux_trs = [tr for tr in plan.transforms if tr.kind == "AuxiliaryFunction"]
+        has_obls = bool(aux_trs and all(obl in plan.stmts for tr in aux_trs for obl in tr.obligations))
+        records.append({
+            "construction_proposed": bool(aux_trs),
+            "obligations_match": has_obls,
+        })
+    return records
+
+
+def residual_wellformedness(residuals: list[object]) -> float:
+    """Automated structural well-formedness score for TypedResidual objects."""
+    if not residuals:
+        return 0.0
+    valid = sum(
+        1 for r in residuals
+        if getattr(r, "critic_class", "") and getattr(r, "shape", None) is not None
+    )
+    return valid / len(residuals)
+
+
+HUMAN_EVALUATION_TAGS = {
+    "naturalness": "human-rating-required",
+    "expert_residual_usefulness": "human-rating-required",
+    "independent_extraction_ground_truth": "human-rating-required",
+}
 
 

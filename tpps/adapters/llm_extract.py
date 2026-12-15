@@ -207,3 +207,61 @@ class LlmExtractor:
                                    "llm extraction ⇒ shape")
                      for n in nodespecs]
         return CandidatePlan(extracted, plan)
+
+
+def elaborate_typed_hole(
+    client,
+    hole_shape: Shape,
+    plan: Plan,
+    *,
+    node_id: str = "elaborated-hole",
+) -> StmtNode:
+    """Propose a speculative statement for a typed hole via LlmClient.elaborate.
+
+    Every proposal passes through admit_fragment before being added strictly at
+    Layer.SPECULATIVE; it never alters TrustRecord or Evidence.
+    """
+    import json
+    from tpps.adapters.llm import admit_fragment
+
+    raw = client.elaborate(f"{hole_shape.head}({','.join(str(a) for a in hole_shape.args)})")
+
+    def _valid_fragment(text: str) -> bool:
+        try:
+            payload = json.loads(text)
+        except Exception:
+            return False
+        return (
+            isinstance(payload, dict)
+            and isinstance(payload.get("head"), str)
+            and bool(payload["head"].strip())
+        )
+
+    admitted = admit_fragment(raw, _valid_fragment)
+    payload = json.loads(admitted)
+    proposed = Shape(
+        str(payload["head"]).strip(),
+        hole_shape.args,
+        regime=str(payload.get("regime", hole_shape.regime)),
+        sort=str(payload.get("sort", hole_shape.sort)),
+    )
+    node = StmtNode(
+        node_id,
+        Stmt(shape=proposed),
+        layer=Layer.SPECULATIVE,
+        provenance=Provenance(
+            producing_attempt="llm-elaborate",
+            source_span=str(payload.get("sketch", "")),
+        ),
+    )
+    plan.add_stmt(node)
+    return node
+
+
+def draft_method_description(client, induced_or_strategy) -> str:
+    """Draft a retrieval-only natural-language description without altering trust or evidence."""
+    if hasattr(induced_or_strategy, "schema"):
+        summary = f"{induced_or_strategy.schema.id}: {induced_or_strategy.schema.conclusion.head}"
+    else:
+        summary = f"{induced_or_strategy.id}: {induced_or_strategy.open_slot}"
+    return str(client.draft_method(summary)).strip()
