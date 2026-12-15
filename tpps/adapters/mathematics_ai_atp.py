@@ -19,6 +19,7 @@ from tpps.core.certificates import CertificateRecord, CertificateStatus
 from tpps.core.evidence import Empirical, Evidence
 from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, StmtNode
 from tpps.core.stmt import Shape, Stmt
+from tpps.reasoning.backward_chain import TypedResidual, classify_residual
 
 
 REQUEST_REQUIRED_FIELDS = (
@@ -212,6 +213,9 @@ class ConvertedSearchResult:
     candidate_certificate: CertificateRecord | None = None
     obstructions: list[dict[str, Any]] = field(default_factory=list)
     budget_used: dict[str, Any] = field(default_factory=dict)
+    residuals: list[TypedResidual] = field(default_factory=list)
+    sharper_subgoals: list[str] = field(default_factory=list)
+    quarantined_pln: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def is_proved_pending_replay(self) -> bool:
@@ -245,11 +249,21 @@ def convert_search_result(
         extraction_confidence=1.0 if disposition == "proved-pending-replay" else 0.0,
     )
 
+    quarantined_pln: list[dict[str, Any]] = []
+    if isinstance(result.get("pln_annotations"), list):
+        quarantined_pln.extend(
+            dict(item) for item in result["pln_annotations"] if isinstance(item, Mapping)
+        )
+
     # 1. Convert formal states into statement nodes
     states = result.get("states", [])
+    state_texts: dict[str, str] = {}
     for st in states:
         sid = st.get("state_id", "")
         text = st.get("goal_text", sid)
+        state_texts[sid] = text
+        if isinstance(st.get("pln_fallback"), Mapping):
+            quarantined_pln.append({"state_id": sid, **dict(st["pln_fallback"])})
         shape = Shape(text, sort="Prop")
         counter_ev = Evidence()
         if disposition == "counterexample" and sid == root_state_id:
@@ -258,6 +272,7 @@ def convert_search_result(
         node = StmtNode(
             id=sid,
             stmt=Stmt(shape=shape),
+            layer=Layer.SPECULATIVE,
             evidence=Evidence(),  # Strictly speculative; no positive evidence invented
             counter_evidence=counter_ev,
             provenance=prov,
@@ -266,12 +281,16 @@ def convert_search_result(
 
     # 2. Convert tactic hyperedges into speculative method instances
     tactic_edges = result.get("tactic_edges", [])
+    expanded_sources: set[str] = set()
     for edge in tactic_edges:
         tid = edge.get("tactic_id", "")
         source_id = edge.get("source_state_id", "")
+        expanded_sources.add(source_id)
         produced_ids = edge.get("produced_goal_ids", [])
         tactic_label = edge.get("tactic_label", "tactic")
         executor_result = edge.get("executor_result", "")
+        if isinstance(edge.get("pln_fallback"), Mapping):
+            quarantined_pln.append({"tactic_id": tid, **dict(edge["pln_fallback"])})
 
         # In backward representation: conclusion is source goal, premises are subgoals
         inst = MethodInstance(
@@ -300,6 +319,88 @@ def convert_search_result(
             status=CertificateStatus.CANDIDATE,
         )
 
+    obstructions = [dict(o) for o in result.get("obstructions", []) if isinstance(o, Mapping)]
+    residuals: list[TypedResidual] = []
+    sharper_subgoals: list[str] = []
+
+    def _add_residual(goal_text: str, origin: str, context: str) -> None:
+        base = TypedResidual(
+            shape=Shape(goal_text, sort="Prop"),
+            origin_schema=origin,
+            context=context,
+        )
+        classified = TypedResidual(
+            shape=base.shape,
+            origin_schema=base.origin_schema,
+            context=base.context,
+            critic_class=classify_residual(base, context),
+        )
+        residuals.append(classified)
+        if goal_text and goal_text not in sharper_subgoals:
+            sharper_subgoals.append(goal_text)
+
+    for obs in obstructions:
+        sid = str(obs.get("state_id", ""))
+        goal_text = str(
+            obs.get("subgoal")
+            or obs.get("goal_text")
+            or state_texts.get(sid, "")
+            or sid
+            or result.get("goal", "")
+            or pid
+        )
+        origin = str(obs.get("reason") or obs.get("origin_schema") or disposition)
+        ctx = str(obs.get("detail") or obs.get("context") or "")
+        _add_residual(goal_text, origin, ctx)
+
+    failed_disposition = disposition in {
+        "exhausted",
+        "budget-exhausted",
+        "stagnated",
+        "counterexample",
+        "failed",
+        "open",
+        "incomplete",
+    } or result.get("solved") is False
+    if not residuals and failed_disposition:
+        origin = (
+            "budget-exhausted"
+            if "budget" in disposition or "exhausted" in disposition
+            else disposition
+        )
+        open_leaves = [
+            st for st in states
+            if st.get("state_id", "") and st.get("state_id", "") not in expanded_sources
+        ]
+        if open_leaves:
+            for leaf in open_leaves:
+                sid = str(leaf.get("state_id", ""))
+                goal_text = str(leaf.get("goal_text") or sid)
+                _add_residual(goal_text, origin, f"open leaf under {disposition}")
+        else:
+            fallback_goal = str(
+                state_texts.get(root_state_id, "")
+                or result.get("goal", "")
+                or root_state_id
+                or pid
+            )
+            _add_residual(fallback_goal, origin, f"search ended with {disposition}")
+
+    if quarantined_pln:
+        plan.metadata["quarantined_pln"] = quarantined_pln
+    if residuals:
+        plan.metadata["residuals"] = [
+            {
+                "goal": r.shape.head,
+                "origin_schema": r.origin_schema,
+                "critic_class": r.critic_class,
+                "context": r.context,
+            }
+            for r in residuals
+        ]
+    if sharper_subgoals:
+        plan.metadata["sharper_subgoals"] = list(sharper_subgoals)
+
     return ConvertedSearchResult(
         plan=plan,
         disposition=disposition,
@@ -307,7 +408,10 @@ def convert_search_result(
         environment_hash=env_hash,
         root_state_id=root_state_id,
         candidate_certificate=candidate_cert,
-        obstructions=list(result.get("obstructions", [])),
+        obstructions=obstructions,
         budget_used=dict(result.get("budget_used", {})),
+        residuals=residuals,
+        sharper_subgoals=sharper_subgoals,
+        quarantined_pln=quarantined_pln,
     )
 

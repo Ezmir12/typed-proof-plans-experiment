@@ -776,3 +776,91 @@ def _stable_id(value: str) -> str:
 
 def _sha256(value: bytes) -> str:
     return "sha256:" + hashlib.sha256(value).hexdigest()
+
+
+def project_journal_to_mork(store: Any, proof_id: str) -> list[str]:
+    """Project every committed event for ``proof_id`` into MORK atom commands."""
+    try:
+        from mork.projector.core import project_event_journal
+    except ImportError as exc:
+        raise RuntimeError(
+            "mork.projector.core is unavailable; install persistent-atp"
+        ) from exc
+
+    chain = list(store.read_chain(proof_id))
+    payloads = list(store.read_events(proof_id))
+    if len(chain) != len(payloads):
+        raise ValueError(
+            f"journal chain/event length mismatch for {proof_id!r}: "
+            f"{len(chain)} != {len(payloads)}"
+        )
+    events = [
+        {
+            "revision": rev,
+            "event_hash": event_hash,
+            "payload": payload,
+        }
+        for (rev, event_hash, _prev_hash), payload in zip(chain, payloads)
+    ]
+    return list(project_event_journal({"events": events}))
+
+
+def export_plan_to_commit_gate_and_mork(
+    plan: Plan,
+    *,
+    database_path: str | Path,
+    proof_id: str,
+    target_id: str,
+    actor: str = "tpps-worker",
+    worker_class: str = "coordinator",
+    lease_id: str = "lease-1",
+    base_revision: int | None = None,
+    fencing_token: int | None = None,
+) -> dict[str, Any]:
+    """Submit a typed proof plan through CommitGate and project its journal to MORK."""
+    gate, store = open_pinned_journal_gate(database_path, proof_id)
+    try:
+        if base_revision is None:
+            head_rev = store.head(proof_id)
+            base_revision = head_rev[0] if isinstance(head_rev, tuple) else int(head_rev or 0)
+        if fencing_token is None:
+            fencing_token = int(
+                store.acquire_lease(
+                    proof_id,
+                    lease_id,
+                    actor=actor,
+                    worker_class=worker_class,
+                )
+            )
+        proposal = plan_to_gate_proposal(
+            plan,
+            proof_id=proof_id,
+            target_id=target_id,
+            actor=actor,
+            worker_class=worker_class,
+            base_revision=base_revision,
+            lease_id=lease_id,
+            fencing_token=fencing_token,
+        )
+        result = submit_to_commit_gate(proposal, gate)
+        accepted = getattr(result, "accepted", None)
+        revision = getattr(result, "revision", None)
+        event_hash = getattr(result, "event_hash", None)
+        if isinstance(result, Mapping):
+            accepted = result.get("accepted", accepted)
+            revision = result.get("revision", revision)
+            event_hash = result.get("event_hash", event_hash)
+        if accepted is not True:
+            raise ValueError(f"CommitGate rejected proposal for {proof_id!r}: {result!r}")
+        apply_commit_provenance(plan, result)
+        mork_commands = project_journal_to_mork(store, proof_id)
+        return {
+            "accepted": True,
+            "proof_id": proof_id,
+            "revision": revision,
+            "event_hash": event_hash,
+            "mork_commands": mork_commands,
+            "proposal": proposal,
+        }
+    finally:
+        store.close()

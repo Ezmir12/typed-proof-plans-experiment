@@ -26,6 +26,7 @@ def _procedure(predicate_ref: str) -> str:
     return {
         "lpo-oriented": "lpo",
         "poly-decreasing": "polyinterp",
+        "no-overlap": "critical-pairs",
     }.get(predicate_ref, predicate_ref)
 
 
@@ -54,11 +55,37 @@ def _verified_certificates(plan: Plan) -> dict[str, CertificateRecord]:
             certificate_id = f"cert-{condition.predicate_ref}"
             procedure = _procedure(condition.predicate_ref)
             payloads = {
-                "lpo": {"precedence": {"f": "g"}, "status": "oriented"},
-                "polyinterp": {"coefficients": [1], "decreasing": True},
-                "asymptotics": {"limit_witness": "fixture"},
-                "domain-calculus": {"containment_witness": "fixture"},
-                "symbolic-regularity": {"order": 1},
+                "lpo": {
+                    "precedence": {"f": 2, "g": 1},
+                    "pairs": [{
+                        "lhs": {"kind": "App", "head": "f", "args": [{"kind": "Var", "name": "x"}]},
+                        "rhs": {"kind": "App", "head": "g", "args": [{"kind": "Var", "name": "x"}]},
+                    }],
+                },
+                "polyinterp": {
+                    "interpretations": {
+                        "f": {"arity": 1, "terms": {"0": 2}},
+                        "g": {"arity": 1, "terms": {"0": 1}},
+                    },
+                    "pairs": [{
+                        "lhs": {"kind": "App", "head": "f", "args": [{"kind": "Var", "name": "x"}]},
+                        "rhs": {"kind": "App", "head": "g", "args": [{"kind": "Var", "name": "x"}]},
+                    }],
+                },
+                "asymptotics": {
+                    "numerator_degree": 0,
+                    "denominator_degree": 2,
+                    "leading_a": 1,
+                    "leading_b": 1,
+                },
+                "domain-calculus": {"a": [0, 0], "r": 1, "b": [0, 0], "R": 2},
+                "symbolic-regularity": {"order_f": 2, "order_h": 1},
+                "critical-pairs": {
+                    "rules": [{
+                        "lhs": {"kind": "App", "head": "f", "args": [{"kind": "Var", "name": "x"}]},
+                        "rhs": {"kind": "Var", "name": "x"},
+                    }],
+                },
             }
             records[certificate_id] = CertificateRecord(
                 certificate_id=certificate_id,
@@ -144,8 +171,6 @@ def test_missing_certificate_rejected(sid):
 @pytest.mark.parametrize("sid", RW.SCHEMA_IDS)
 def test_full_contract_accepted(sid):
     plan = _contract_plan(sid)
-    if sid not in FULLY_VALIDATED:
-        pytest.skip(f"{sid} conditions have no concrete validator yet")
     report = T.check_plan(
         plan, REG, verified_certificates=_verified_certificates(plan))
     assert report.ok, report.diagnostic
