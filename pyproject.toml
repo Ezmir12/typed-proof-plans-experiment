@@ -11,10 +11,20 @@ commit-gate = [
     "persistent-atp @ git+https://github.com/iCog-Labs-Dev/persistent-atp.git@2f3ac00ae4ced1f9a508df6bc0379fe97a152323",
 ]
 
+[project.scripts]
+tpps = "tpps.main:main"
+
 [dependency-groups]
 dev = [
     "pytest>=9.1.1",
 ]
+
+[tool.uv]
+package = true
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tpps", "tpps.*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

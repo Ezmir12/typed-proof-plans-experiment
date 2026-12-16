@@ -1,7 +1,9 @@
 """Exact boundary, rejection, and acceptance tests for kernel certificate checkers."""
 
 from fractions import Fraction
+import json
 
+from tpps.main import main as cli_main
 from tpps.adapters.kernel import Certificate, recheck
 from tpps.adapters.mathematics_ai_atp import convert_search_result
 from tpps.adapters.persistent_atp import export_plan_to_commit_gate_and_mork
@@ -319,3 +321,213 @@ def test_convert_search_result_produces_typed_residuals_and_quarantines_pln():
         assert node.evidence.formal is Formal.NONE
     for inst in converted.plan.insts.values():
         assert inst.layer is Layer.SPECULATIVE
+
+
+def test_cli_plan_and_prove_paths(tmp_path, monkeypatch, capsys):
+    # 1. `tpps plan` with demo extractor on an open claim skips CommitGate cleanly.
+    monkeypatch.setenv("TPPS_EXTRACTOR", "demo")
+    rc = cli_main([
+        "plan",
+        "Every bounded entire function is constant.",
+        "--log-dir",
+        str(tmp_path / "logs"),
+        "--commit-gate-db",
+        str(tmp_path / "gate.sqlite"),
+    ])
+    assert rc == 0
+    plan_out = json.loads(capsys.readouterr().out)
+    assert "run_id" in plan_out
+    assert plan_out["commit_gate"] == {"skipped": "plan not accepted"}
+
+    # 2. `tpps prove` with a mocked ATP failure returns structured TypedResidual JSON.
+    from tpps.adapters.lean_replay import ProofSearchOutcome
+
+    def _fake_search(*args, **kwargs):
+        return ProofSearchOutcome(
+            run_id="r-fail",
+            goal_sha256="sha256:0000",
+            search_started_at="2026-01-01T00:00:00Z",
+            search_completed_at="2026-01-01T00:00:01Z",
+            search_result={
+                "solved": False,
+                "disposition": "budget-exhausted",
+                "obstructions": [
+                    {
+                        "state_id": "s0",
+                        "reason": "budget-exhausted",
+                        "subgoal": "Nat.add n 0 = n",
+                    }
+                ],
+            },
+            search_artifact_path=tmp_path / "search.json",
+            search_artifact_sha256="sha256:1111",
+            replay_artifact=None,
+        )
+
+    monkeypatch.setattr("tpps.main.search_for_candidate", _fake_search)
+    failure_store = tmp_path / "failures.jsonl"
+    rc_fail = cli_main([
+        "prove",
+        "∀ n : Nat, n + 0 = n",
+        "--atp-url",
+        "http://127.0.0.1:8000",
+        "--artifact-dir",
+        str(tmp_path / "artifacts"),
+        "--failure-store",
+        str(failure_store),
+        "--max-retries",
+        "0",
+    ])
+    assert rc_fail == 1
+    fail_out = json.loads(capsys.readouterr().out)
+    assert fail_out["solved"] is False
+    assert fail_out["disposition"] == "budget-exhausted"
+    assert fail_out["residuals"][0]["critic_class"] == "overstrong target"
+    assert fail_out["sharper_subgoals"] == ["Nat.add n 0 = n"]
+    assert fail_out["next_proposal"]["action"] == "split or weaken target to sharper subgoals"
+    assert failure_store.is_file()
+
+    # Second matching failure triggers BarrierConjecture from persisted FailureCertificates,
+    # and --max-retries 1 automatically retries the sharper subgoal.
+    call_goals: list[str] = []
+
+    def _fake_search_retry(base_url, goal, **kwargs):
+        call_goals.append(goal.proposition)
+        if len(call_goals) == 1:
+            return _fake_search(base_url, goal, **kwargs)
+        return ProofSearchOutcome(
+            run_id="r-retry-ok",
+            goal_sha256="sha256:0000",
+            search_started_at="2026-01-01T00:00:00Z",
+            search_completed_at="2026-01-01T00:00:01Z",
+            search_result={"solved": True, "proof_trace": {"tactics": ["simp"]}},
+            search_artifact_path=tmp_path / "search-retry.json",
+            search_artifact_sha256="sha256:3333",
+            replay_artifact=None,
+        )
+
+    monkeypatch.setattr("tpps.main.search_for_candidate", _fake_search_retry)
+    monkeypatch.setattr(
+        "tpps.main.replay_candidate",
+        lambda goal, outcome, **kwargs: _fake_replay_candidate_fn(outcome),
+    )
+
+    from dataclasses import replace as _dc_replace
+    from tpps.adapters.lean_replay import _REPLAY_VERIFICATION_KEY as _KEY, LeanReplayArtifact as _Art
+
+    def _fake_replay_candidate_fn(outcome):
+        src = tmp_path / "retry.lean"
+        src.write_text("theorem tpps_replayed_candidate : Nat.add n 0 = n := by\n  simp\n")
+        art = _Art(
+            theorem_name="tpps_replayed_candidate",
+            source_path=src,
+            source_sha256="sha256:" + "a" * 64,
+            goal_sha256="sha256:" + "b" * 64,
+            trace_sha256="sha256:" + "c" * 64,
+            environment_sha256="sha256:" + "d" * 64,
+            lean_version="Lean (version 4.14.0)",
+            replayed_at="2026-01-01T00:00:00Z",
+            sorry_detected=False,
+            stdout="",
+            _verification_key=_KEY,
+        )
+        return _dc_replace(outcome, replay_artifact=art)
+
+    rc_retry = cli_main([
+        "prove",
+        "∀ n : Nat, n + 0 = n",
+        "--atp-url",
+        "http://127.0.0.1:8000",
+        "--artifact-dir",
+        str(tmp_path / "artifacts"),
+        "--failure-store",
+        str(failure_store),
+        "--max-retries",
+        "1",
+    ])
+    assert rc_retry == 0
+    assert call_goals == ["∀ n : Nat, n + 0 = n", "Nat.add n 0 = n"]
+    assert len(failure_store.read_text().splitlines()) == 2
+    capsys.readouterr()
+
+    # 3. `tpps prove --tactic ... --commit-gate-db ...` commits & projects to MORK.
+    from tpps.adapters.lean_replay import _REPLAY_VERIFICATION_KEY, LeanReplayArtifact
+
+    def _fake_replay(*args, **kwargs):
+        src = tmp_path / "replayed.lean"
+        src.write_text("theorem tpps_replayed_candidate : ∀ n : Nat, n + 0 = n := by\n  simp\n")
+        return LeanReplayArtifact(
+            theorem_name="tpps_replayed_candidate",
+            source_path=src,
+            source_sha256="sha256:" + "a" * 64,
+            goal_sha256="sha256:" + "b" * 64,
+            trace_sha256="sha256:" + "c" * 64,
+            environment_sha256="sha256:" + "d" * 64,
+            lean_version="Lean (version 4.14.0)",
+            replayed_at="2026-01-01T00:00:00Z",
+            sorry_detected=False,
+            stdout="",
+            _verification_key=_REPLAY_VERIFICATION_KEY,
+        )
+
+    monkeypatch.setattr("tpps.main.replay_tactic_trace", _fake_replay)
+    rc_ok = cli_main([
+        "prove",
+        "∀ n : Nat, n + 0 = n",
+        "--tactic",
+        "simp",
+        "--artifact-dir",
+        str(tmp_path / "artifacts"),
+        "--commit-gate-db",
+        str(tmp_path / "gate.sqlite"),
+    ])
+    assert rc_ok == 0
+    ok_out = json.loads(capsys.readouterr().out)
+    assert ok_out["solved"] is True
+    assert ok_out["sorry_detected"] is False
+    assert ok_out["commit_gate"]["revision"] == 1
+    assert ok_out["commit_gate"]["mork_commands_count"] > 0
+
+    # 4. `tpps plan --atp-url ...` dispatches open nodes to ATP and replays on success.
+    def _fake_search_solved(*args, **kwargs):
+        return ProofSearchOutcome(
+            run_id="r-ok",
+            goal_sha256="sha256:0000",
+            search_started_at="2026-01-01T00:00:00Z",
+            search_completed_at="2026-01-01T00:00:01Z",
+            search_result={"solved": True, "proof_trace": {"tactics": ["simp"]}},
+            search_artifact_path=tmp_path / "search-ok.json",
+            search_artifact_sha256="sha256:2222",
+            replay_artifact=None,
+        )
+
+    def _fake_replay_candidate(goal, outcome, **kwargs):
+        from dataclasses import replace
+        return replace(outcome, replay_artifact=_fake_replay())
+
+    monkeypatch.setattr("tpps.main.search_for_candidate", _fake_search_solved)
+    monkeypatch.setattr("tpps.main.replay_candidate", _fake_replay_candidate)
+    rc_dispatch = cli_main([
+        "plan",
+        "Every bounded entire function is constant.",
+        "--log-dir",
+        str(tmp_path / "logs-dispatch"),
+        "--atp-url",
+        "http://127.0.0.1:8000",
+        "--artifact-dir",
+        str(tmp_path / "artifacts"),
+    ])
+    assert rc_dispatch == 0
+    dispatch_out = json.loads(capsys.readouterr().out)
+    assert "atp_dispatch" in dispatch_out
+    assert any(item["solved"] is True for item in dispatch_out["atp_dispatch"])
+
+    # 5. `tpps verify` checks exact certificates fail-closed.
+    cert_path = tmp_path / "cert.json"
+    cert_path.write_text(json.dumps({
+        "procedure": "domain-calculus",
+        "verifier_version": "v1",
+        "payload": {"a": [0, 0], "r": 1, "b": [0, 0], "R": 2},
+    }))
+    assert cli_main(["verify", str(cert_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True

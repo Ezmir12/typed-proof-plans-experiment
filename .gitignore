@@ -19,3 +19,6 @@ logs/
 
 # Lean / Lake build cache
 .lake/
+
+# Local CLI run artifacts and logs
+.tpps-runs/
