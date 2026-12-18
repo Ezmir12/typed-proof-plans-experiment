@@ -306,9 +306,10 @@ def _cmd_prove(args: argparse.Namespace) -> int:
     artifact_dir.mkdir(parents=True, exist_ok=True)
 
     if args.tactic:
+        replayed_goal = goal
         artifact = replay_tactic_trace(
-            goal,
-            _build_tactic_trace(goal.proposition, args.tactic),
+            replayed_goal,
+            _build_tactic_trace(replayed_goal.proposition, args.tactic),
             project_root=args.lean_project,
             artifact_dir=artifact_dir,
         )
@@ -373,8 +374,9 @@ def _cmd_prove(args: argparse.Namespace) -> int:
                 artifact_dir=artifact_dir,
                 request_timeout=args.request_timeout,
             )
+        replayed_goal = current_goal
         outcome = replay_candidate(
-            current_goal,
+            replayed_goal,
             outcome,
             project_root=args.lean_project,
             artifact_dir=artifact_dir,
@@ -386,24 +388,34 @@ def _cmd_prove(args: argparse.Namespace) -> int:
     else:
         raise SystemExit("Either --atp-url or at least one --tactic must be provided.")
 
-    plan = Plan(proof_id)
+    original_goal_proved = (replayed_goal == goal)
+    effective_proof_id = (
+        proof_id
+        if original_goal_proved
+        else f"proof-{replayed_goal.sha256.removeprefix('sha256:')[:12]}"
+    )
+    plan = Plan(effective_proof_id)
     plan.add_stmt(StmtNode(
         "goal",
-        Stmt(shape=Shape(goal.proposition, sort="Prop")),
-        evidence=Evidence(formal=Formal.KERNEL, env_hash=env_hash),
+        Stmt(shape=Shape(replayed_goal.proposition, sort="Prop")),
+        evidence=Evidence(formal=Formal.KERNEL, kernel_system="lean4", env_hash=env_hash),
     ))
     output: dict[str, object] = {
-        "solved": True,
-        "proof_id": proof_id,
+        "solved": original_goal_proved,
+        "proof_id": effective_proof_id,
+        "proved_goal": replayed_goal.proposition,
         "sorry_detected": sorry_detected,
         "environment_sha256": env_hash,
         "lean_source": source_path,
     }
+    if not original_goal_proved:
+        output["original_goal"] = goal.proposition
+        output["proved_subgoal"] = replayed_goal.proposition
     if args.commit_gate_db:
         exported = export_plan_to_commit_gate_and_mork(
             plan,
             database_path=args.commit_gate_db,
-            proof_id=proof_id,
+            proof_id=effective_proof_id,
             target_id="goal",
         )
         output["commit_gate"] = {
@@ -412,7 +424,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
             "mork_commands_count": len(exported["mork_commands"]),
         }
     print(json.dumps(output, indent=2))
-    return 0
+    return 0 if original_goal_proved else 1
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:

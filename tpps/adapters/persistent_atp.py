@@ -19,6 +19,7 @@ from typing import Any, Mapping
 
 from tpps.adapters.lean_replay import LeanReplayArtifact, render_replay_source
 from tpps.adapters.mathematics_ai_atp import LeanGoal
+from tpps.core.evidence import Formal
 from tpps.core.plan import Layer, Plan, Provenance
 
 
@@ -225,6 +226,20 @@ def plan_to_gate_proposal(
             continue
         scoped_id = f"{proof_id}/{nid}"
         statement = repr(node.stmt)
+        if node.evidence.formal is Formal.KERNEL:
+            env = node.evidence.env_hash.strip()
+            if not env or env.startswith(("mock-", "forged-")):
+                raise ValueError(
+                    f"node {nid!r} claims Formal.KERNEL without a verified environment hash"
+                )
+        evidence_fields = {
+            "evidence_formal": node.evidence.formal.name,
+            "evidence_certified": node.evidence.certified.name,
+            "evidence_reviewed": node.evidence.reviewed.name,
+            "evidence_empirical": node.evidence.empirical.name,
+            "evidence_fresh": node.evidence.fresh.name,
+            "env_hash": node.evidence.env_hash,
+        }
         provenance = {
             "source_span": node.provenance.source_span,
             "extraction_confidence": node.provenance.extraction_confidence,
@@ -235,7 +250,7 @@ def plan_to_gate_proposal(
                 "op": "upsert_node",
                 "label": "SpeculativeHypothesis",
                 "id": scoped_id,
-                "fields": {"statement": statement, **provenance},
+                "fields": {"statement": statement, **evidence_fields, **provenance},
             })
         else:
             ops.append({
@@ -245,6 +260,7 @@ def plan_to_gate_proposal(
                 "fields": {
                     "statement": statement,
                     "status": "provisional",
+                    **evidence_fields,
                     **provenance,
                 },
             })

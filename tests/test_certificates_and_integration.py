@@ -2,6 +2,7 @@
 
 from fractions import Fraction
 import json
+import pytest
 
 from tpps.main import main as cli_main
 from tpps.adapters.kernel import Certificate, recheck
@@ -445,10 +446,13 @@ def test_cli_plan_and_prove_paths(tmp_path, monkeypatch, capsys):
         "--max-retries",
         "1",
     ])
-    assert rc_retry == 0
+    assert rc_retry == 1
     assert call_goals == ["∀ n : Nat, n + 0 = n", "Nat.add n 0 = n"]
     assert len(failure_store.read_text().splitlines()) == 2
-    capsys.readouterr()
+    retry_out = json.loads(capsys.readouterr().out)
+    assert retry_out["solved"] is False
+    assert retry_out["original_goal"] == "∀ n : Nat, n + 0 = n"
+    assert retry_out["proved_subgoal"] == "Nat.add n 0 = n"
 
     # 3. `tpps prove --tactic ... --commit-gate-db ...` commits & projects to MORK.
     from tpps.adapters.lean_replay import _REPLAY_VERIFICATION_KEY, LeanReplayArtifact
@@ -531,3 +535,53 @@ def test_cli_plan_and_prove_paths(tmp_path, monkeypatch, capsys):
     }))
     assert cli_main(["verify", str(cert_path)]) == 0
     assert json.loads(capsys.readouterr().out)["verified"] is True
+
+
+def test_gate_export_distinguishes_kernel_vs_sketched_and_rejects_mock_kernel(tmp_path):
+    kernel_plan = Plan("kernel-plan")
+    kernel_plan.add_stmt(
+        StmtNode(
+            "goal",
+            Stmt(shape=Shape("G")),
+            evidence=Evidence(formal=Formal.KERNEL, env_hash="sha256:" + "a" * 64),
+        )
+    )
+    sketched_plan = Plan("kernel-plan")
+    sketched_plan.add_stmt(
+        StmtNode(
+            "goal",
+            Stmt(shape=Shape("G")),
+            evidence=Evidence(formal=Formal.SKETCHED),
+        )
+    )
+    res_kernel = export_plan_to_commit_gate_and_mork(
+        kernel_plan,
+        database_path=tmp_path / "kernel.sqlite",
+        proof_id="proof-cmp",
+        target_id="goal",
+    )
+    res_sketched = export_plan_to_commit_gate_and_mork(
+        sketched_plan,
+        database_path=tmp_path / "sketched.sqlite",
+        proof_id="proof-cmp",
+        target_id="goal",
+    )
+    assert res_kernel["mork_commands"] != res_sketched["mork_commands"]
+    assert any("KERNEL" in cmd for cmd in res_kernel["mork_commands"])
+    assert any("SKETCHED" in cmd for cmd in res_sketched["mork_commands"])
+
+    forged_plan = Plan("forged-plan")
+    forged_plan.add_stmt(
+        StmtNode(
+            "goal",
+            Stmt(shape=Shape("G")),
+            evidence=Evidence(formal=Formal.KERNEL, env_hash="mock-env-0000"),
+        )
+    )
+    with pytest.raises(ValueError, match="verified environment hash"):
+        export_plan_to_commit_gate_and_mork(
+            forged_plan,
+            database_path=tmp_path / "forged.sqlite",
+            proof_id="proof-forged",
+            target_id="goal",
+        )
