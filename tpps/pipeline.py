@@ -285,7 +285,7 @@ def run_pipeline(nl_text: str, log_dir: str | Path = "logs/runs",
                 st.set_output({"extractor": extractor_label,
                                "declined": True, "reason": str(exc)})
                 return done()
-            except (VocabularyViolation, LlmError) as exc:
+            except (VocabularyViolation, LlmError, ValueError) as exc:
                 last_error = exc
                 diagnostic = f"{type(exc).__name__}: {exc}"
                 st.set_output({"extractor": extractor_label,
