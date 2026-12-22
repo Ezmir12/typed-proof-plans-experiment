@@ -417,12 +417,13 @@ def test_cli_plan_and_prove_paths(tmp_path, monkeypatch, capsys):
     from tpps.adapters.lean_replay import _REPLAY_VERIFICATION_KEY as _KEY, LeanReplayArtifact as _Art
 
     def _fake_replay_candidate_fn(outcome):
+        import hashlib
         src = tmp_path / "retry.lean"
         src.write_text("theorem tpps_replayed_candidate : Nat.add n 0 = n := by\n  simp\n")
         art = _Art(
             theorem_name="tpps_replayed_candidate",
             source_path=src,
-            source_sha256="sha256:" + "a" * 64,
+            source_sha256="sha256:" + hashlib.sha256(src.read_bytes()).hexdigest(),
             goal_sha256="sha256:" + "b" * 64,
             trace_sha256="sha256:" + "c" * 64,
             environment_sha256="sha256:" + "d" * 64,
@@ -458,12 +459,13 @@ def test_cli_plan_and_prove_paths(tmp_path, monkeypatch, capsys):
     from tpps.adapters.lean_replay import _REPLAY_VERIFICATION_KEY, LeanReplayArtifact
 
     def _fake_replay(*args, **kwargs):
+        import hashlib
         src = tmp_path / "replayed.lean"
         src.write_text("theorem tpps_replayed_candidate : ∀ n : Nat, n + 0 = n := by\n  simp\n")
         return LeanReplayArtifact(
             theorem_name="tpps_replayed_candidate",
             source_path=src,
-            source_sha256="sha256:" + "a" * 64,
+            source_sha256="sha256:" + hashlib.sha256(src.read_bytes()).hexdigest(),
             goal_sha256="sha256:" + "b" * 64,
             trace_sha256="sha256:" + "c" * 64,
             environment_sha256="sha256:" + "d" * 64,
@@ -585,3 +587,79 @@ def test_gate_export_distinguishes_kernel_vs_sketched_and_rejects_mock_kernel(tm
             proof_id="proof-forged",
             target_id="goal",
         )
+
+
+def test_gate_export_includes_evidence_on_speculative_hypothesis(tmp_path):
+    plan = Plan("spec-hyp-plan")
+    plan.add_stmt(
+        StmtNode(
+            "hyp",
+            Stmt(shape=Shape("AuxBound")),
+            layer=Layer.SPECULATIVE,
+            evidence=Evidence(formal=Formal.SKETCHED, env_hash="sketch-ref"),
+        )
+    )
+    plan.add_stmt(
+        StmtNode(
+            "goal",
+            Stmt(shape=Shape("Target")),
+            layer=Layer.COMMITTED,
+            evidence=Evidence(formal=Formal.NONE),
+        )
+    )
+    exported = export_plan_to_commit_gate_and_mork(
+        plan,
+        database_path=tmp_path / "spec.sqlite",
+        proof_id="proof-spec-hyp",
+        target_id="goal",
+    )
+    spec_ops = [
+        op for op in exported["proposal"].ops
+        if op.get("label") == "SpeculativeHypothesis"
+    ]
+    assert len(spec_ops) == 1
+    fields = spec_ops[0]["fields"]
+    assert fields["evidence_formal"] == "SKETCHED"
+    assert fields["evidence_certified"] == "NONE"
+    assert fields["env_hash"] == "sketch-ref"
+
+
+def test_pipeline_retries_on_value_error_and_stops_when_exhausted(tmp_path):
+    from tpps.adapters.extract import CandidatePlan
+    from tpps.pipeline import PipelineHooks, run_pipeline
+
+    attempts: list[str] = []
+
+    def _always_bad_feedback(_text: str, diagnostic: str) -> CandidatePlan:
+        attempts.append(diagnostic)
+        raise ValueError("instance 'i1' references unknown node 'Missing'")
+
+    hooks = PipelineHooks(
+        extract_fn=lambda text: _always_bad_feedback(text, ""),
+        feedback_fn=_always_bad_feedback,
+    )
+    with pytest.raises(ValueError, match="references unknown node 'Missing'"):
+        run_pipeline("Test statement", log_dir=str(tmp_path / "logs"), hooks=hooks)
+    assert len(attempts) == 3
+    assert attempts[0] == ""
+    assert "ValueError: instance 'i1' references unknown node 'Missing'" in attempts[1]
+
+    # Succeeds when a later retry fixes the ValueError.
+    calls = {"n": 0}
+
+    def _recover_on_retry(_text: str, _diagnostic: str) -> CandidatePlan:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ValueError("bad node ref")
+        p = Plan("recovered")
+        p.add_stmt(StmtNode("g", Stmt(shape=Shape("Terminates", (Var("R"),), sort="TRS"))))
+        return CandidatePlan(plan=p, nodes=[])
+
+    hooks_ok = PipelineHooks(
+        extract_fn=lambda text: _recover_on_retry(text, ""),
+        feedback_fn=_recover_on_retry,
+    )
+    res = run_pipeline("Test statement", log_dir=str(tmp_path / "logs-ok"), hooks=hooks_ok)
+    assert calls["n"] == 3  # attempt 1 (ValueError), attempt 2 (recovered), + roundtrip
+    assert res.plan is not None
+    assert res.plan.id == "recovered"

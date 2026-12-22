@@ -117,11 +117,14 @@ def render(plan: Plan, target: str, requirement: Evidence,
             continue
 
         if node_id in obl_ids:
-            evidence_tag = ""
-            if register is Register.ANNOTATED:
-                formatted_tag = _evidence_tag(node.evidence, requirement)
-                evidence_tag = f" {formatted_tag}" if formatted_tag else ""
-            lines.append(f"It remains to show that {node_id}{regime}{evidence_tag}.")
+            if is_closed(node.evidence, requirement):
+                lines.append(f"The obligation {node_id}{regime} is discharged.")
+            else:
+                evidence_tag = ""
+                if register is Register.ANNOTATED:
+                    formatted_tag = _evidence_tag(node.evidence, requirement)
+                    evidence_tag = f" {formatted_tag}" if formatted_tag else ""
+                lines.append(f"It remains to show that {node_id}{regime}{evidence_tag}.")
             continue
 
         # Counter-evidence / barrier hypothesis prose

@@ -316,6 +316,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
         env_hash = artifact.environment_sha256
         sorry_detected = artifact.sorry_detected
         source_path = str(artifact.source_path)
+        verified_evidence = artifact.to_evidence()
     elif args.atp_url:
         current_goal = goal
         attempts: list[dict[str, object]] = []
@@ -385,6 +386,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
         env_hash = outcome.replay_artifact.environment_sha256
         sorry_detected = outcome.replay_artifact.sorry_detected
         source_path = str(outcome.replay_artifact.source_path)
+        verified_evidence = outcome.replay_artifact.to_evidence()
     else:
         raise SystemExit("Either --atp-url or at least one --tactic must be provided.")
 
@@ -398,7 +400,7 @@ def _cmd_prove(args: argparse.Namespace) -> int:
     plan.add_stmt(StmtNode(
         "goal",
         Stmt(shape=Shape(replayed_goal.proposition, sort="Prop")),
-        evidence=Evidence(formal=Formal.KERNEL, kernel_system="lean4", env_hash=env_hash),
+        evidence=verified_evidence,
     ))
     output: dict[str, object] = {
         "solved": original_goal_proved,
