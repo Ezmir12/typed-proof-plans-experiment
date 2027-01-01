@@ -185,7 +185,8 @@ def strategy_independence_cast_plan() -> Plan:
     p = Plan("strategy-independence")
     p.add_stmt(StmtNode("equiv-set",
                         Stmt(shape=Shape("Equiv", (), regime="as Set", sort="RelSpace"))))
-    t = Bypass(Shape("Equiv", (), regime="as Set", sort="RelSpace"),
+    t = Bypass("equiv-set",
+               Shape("Equiv", (), regime="as Set", sort="RelSpace"),
                Shape("Equiv", (), regime="as Multiset", sort="ResultMultiset"),
                blame="worker-attempt-7")
     t.apply(p)
