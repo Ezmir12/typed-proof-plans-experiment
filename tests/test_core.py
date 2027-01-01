@@ -6,7 +6,8 @@ from tpps.core import typecheck as T
 from tpps.core.evidence import (BOTTOM, Certified, Empirical, Evidence, Formal, Fresh,
                                 Reviewed, aggregate, check_support_consistent, conjoin,
                                 is_closed, is_kernel_refuted)
-from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, StmtNode
+from tpps.core.plan import (Layer, MethodInstance, Plan, Provenance, StmtNode,
+                            TransformRecord)
 from tpps.core.schema import (CondTag, Condition, MethodSchema, SchemaRegistry,
                               TrustRecord, TrustStatus)
 from tpps.core.trust import TrustDecision
@@ -16,8 +17,7 @@ from tpps.core.stmt import (App, CheckKind, Const, Shape, Stmt, Var, alpha_eq, b
                             run_check, unify_exact)
 from tpps.reasoning.transform import (AuxiliaryFunction, Bypass, Compress, Contradiction,
                                       FixPoint, GeneralizeSpecialize, SortClashError,
-                                      cast_evidence, elaboration_ready,
-                                      transformation_sound)
+                                      cast_evidence)
 
 
 def K(**kw):
@@ -239,6 +239,24 @@ def test_committed_cycle_detected_speculative_allowed():
     assert p.committed_cycle() is None
 
 
+def test_committed_cycle_includes_transform_edges_and_ignores_context_self_edge():
+    p = Plan("transform-cycle")
+    p.add_stmt(StmtNode("a", Stmt(shape=Shape("A", ()))))
+    p.add_stmt(StmtNode("b", Stmt(shape=Shape("B", ()))))
+    p.transforms.extend((
+        TransformRecord("a-to-b", "test", "a", "b"),
+        TransformRecord("b-to-a", "test", "b", "a"),
+    ))
+    assert p.committed_cycle() == ["a", "b", "a"]
+
+    context_growth = Plan("context-growth")
+    context_growth.add_stmt(StmtNode("goal", Stmt(shape=Shape("Goal", ()))))
+    context_growth.transforms.append(
+        TransformRecord("fix-point", "FixPoint", "goal", "goal")
+    )
+    assert context_growth.committed_cycle() is None
+
+
 def test_plan_rejects_duplicate_ids_and_reports_graph_errors():
     p = Plan("invariants")
     p.add_stmt(StmtNode("a", Stmt(shape=Shape("A", ()))))
@@ -353,16 +371,18 @@ def test_bypass_cast_evidence_cap_and_blame():
     p = Plan("cast")
     p.add_stmt(StmtNode("s", Stmt(shape=Shape("Equiv", (), regime="as Set",
                                               sort="RelSpace"))))
-    t = Bypass(Shape("Equiv", (), regime="as Set", sort="RelSpace"),
+    t = Bypass("s", Shape("Equiv", (), regime="as Set", sort="RelSpace"),
                Shape("Equiv", (), regime="as Multiset", sort="ResultMultiset"),
                blame="worker-attempt-7")
     res = t.apply(p)
     assert res is not None and res.obligations and "worker-attempt-7" in res.soundness_note
-    assert p.insts["cast-Equiv-Equiv"].obligations == res.obligations
+    assert p.transforms[-1].kind == "Bypass"
+    assert list(p.transforms[-1].obligations) == res.obligations
 
 
 def test_bypass_sort_clash_rejected_at_construction():
-    t = Bypass(Shape("A", (), sort="Expr"), Shape("B", (), sort="Domain"))
+    t = Bypass("missing", Shape("A", (), sort="Expr"),
+               Shape("B", (), sort="Domain"))
     with pytest.raises(SortClashError):
         t.apply(Plan("x"))
 
@@ -373,21 +393,20 @@ def test_other_transforms_emit_obligations():
     assert Contradiction(target="t").apply(p).obligations == ["witness-t"]
     assert FixPoint(target="t").apply(p).obligations == ["testpoint-t"]
     r = AuxiliaryFunction(target="t", construction="g := f/z",
-                          new_shape=Shape("GoalG", ())).apply(p)
+                          new_shape=Shape("GoalG", ()),
+                          wellformed_shape=Shape("Holo", ())).apply(p)
     assert r.obligations == ["wf-t", "transfer-t"]
-    GeneralizeSpecialize(target="t", subst={"x": Const("c")}).apply(p)
-    assert Compress(schema_ref="S", premises=["t"], conclusion="t").apply(p) is not None
-
-
-def test_soundness_gates():
-    assert elaboration_ready(True, True, True, True)
-    assert not elaboration_ready(True, True, True, False)  # needs all legs
-    assert transformation_sound(True)
-    assert not transformation_sound(False)  # no closure before discharge
+    before_specialization = p.stmts["t"].stmt.shape.head
+    specialized = GeneralizeSpecialize(
+        target="t", subst={"x": Const("c")}).apply(p)
+    assert specialized is not None and specialized.obligations
+    assert before_specialization == "GoalG"
+    compressed = Compress(schema_ref="S", premises=["t"], conclusion="t").apply(p)
+    assert compressed is not None and compressed.obligations
 
 
 def test_transforms_are_not_method_schemas():
     from tpps.reasoning.transform import PlanTransform
-    t = Bypass(Shape("A", ()), Shape("A", ()))
+    t = Bypass("s", Shape("A", ()), Shape("A", ()))
     assert isinstance(t, PlanTransform)
     assert not isinstance(t, MethodSchema)

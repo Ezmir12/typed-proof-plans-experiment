@@ -1,7 +1,8 @@
 import pytest
 
 from tpps.core.evidence import Evidence, Formal, Reviewed
-from tpps.core.plan import Layer, MethodInstance, Plan, Provenance, Role, StmtNode
+from tpps.core.plan import (Layer, MethodInstance, Plan, Provenance, Role,
+                            StmtNode, TransformRecord)
 from tpps.core.serialization import (
     SERIALIZATION_VERSION,
     SerializationError,
@@ -51,6 +52,15 @@ def _plan() -> Plan:
         provenance=Provenance(producing_attempt="attempt-2"),
     ))
     plan.roles.append(Role("premise", "Invariant", "finite state"))
+    plan.transforms.append(TransformRecord(
+        "cast-1", "Bypass", "premise", "conclusion", ("obligation",),
+        Provenance(producing_attempt="attempt-cast"),
+        "Bypass-Soundness",
+    ))
+    plan.metadata = {
+        "active_domain": frozenset({Const("S0")}),
+        "initial_state": {Shape("Seed", (Const("S0"),))},
+    }
     return plan
 
 
@@ -60,13 +70,20 @@ def test_plan_round_trip_preserves_structure_and_metadata():
     assert structural_diff(original, restored) == []
     assert restored.insts["instance"].premises == ["premise"]
     assert restored.insts["instance"].obligations == ["obligation"]
+    assert restored.transforms == original.transforms
+    assert restored.transforms[0].soundness_theorem == "Bypass-Soundness"
     assert restored.roles == [Role("premise", "Invariant", "finite state")]
+    assert restored.metadata == original.metadata
 
 
 def test_encoding_is_versioned_and_deterministic():
     payload = encode_plan(_plan())
     assert payload["version"] == SERIALIZATION_VERSION
     assert payload == encode_plan(_plan())
+
+    reordered = _plan()
+    reordered.metadata = dict(reversed(list(reordered.metadata.items())))
+    assert encode_plan(reordered) == payload
 
 
 def test_unknown_version_is_rejected():
@@ -86,6 +103,11 @@ def test_malformed_references_and_duplicate_ids_are_rejected():
     duplicate["stmts"].append(dict(duplicate["stmts"][0]))
     with pytest.raises(SerializationError, match="duplicate statement id"):
         decode_plan(duplicate)
+
+    bad_transform = encode_plan(_plan())
+    bad_transform["transforms"][0]["target"] = "missing"
+    with pytest.raises(SerializationError, match="unknown statement"):
+        decode_plan(bad_transform)
 
 
 def test_unsupported_term_payload_is_rejected():

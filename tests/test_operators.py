@@ -216,3 +216,82 @@ def test_commit_gate_typing_pass_and_retrieval():
     other = store.commit_gate_typing_pass(
         ["(plan other stmt n (seq [] Z))"], lambda: (True, ""))
     assert other.content_hash != rec.content_hash
+
+
+# --- Transform Contracts ---
+def test_transform_contracts_emit_typed_obligations():
+    from tpps.core.evidence import Evidence, Formal, Reviewed
+    from tpps.core.plan import Layer
+    from tpps.reasoning.transform import (
+        AuxiliaryFunction, Bypass, Compress, Contradiction, FixPoint,
+        GeneralizeSpecialize, SortClashError, cast_evidence,
+    )
+
+    p = Plan("contracts")
+    p.add_stmt(StmtNode("s", Stmt(shape=Shape("A", (Var("x"),), sort="RelSpace"))))
+
+    # Bypass with bridgeable sort + blame + meet rule
+    bp = Bypass(
+        "s",
+        Shape("A", (Var("x"),), sort="RelSpace"),
+        Shape("B", (Var("x"),), sort="ResultMultiset"),
+        blame="attempt-9",
+    )
+    r_bp = bp.apply(p)
+    assert r_bp is not None and r_bp.blame == "attempt-9"
+    assert r_bp.obligations == ["obl-A-implies-B"]
+    assert p.transforms[-1].source == "s"
+    assert p.transforms[-1].soundness_theorem == r_bp.soundness_reference
+    assert p.stmts["obl-A-implies-B"].stmt.shape.head == "Implies"
+    assert len(p.stmts["obl-A-implies-B"].stmt.shape.args) == 2
+    assert p.transforms[-1].kind == "Bypass"
+    capped = cast_evidence(
+        Evidence(formal=Formal.KERNEL, env_hash="lean", reviewed=Reviewed.INDEPENDENT),
+        Evidence(),
+    )
+    assert capped.formal is Formal.NONE
+
+    # Hard sort clash rejected at construction
+    with pytest.raises(SortClashError):
+        Bypass("s", Shape("A", (), sort="Expr"),
+               Shape("B", (), sort="Domain")).apply(p)
+
+    # AuxiliaryFunction requires explicit wellformed_shape and types transfer Implies(new, old)
+    r_aux = AuxiliaryFunction(
+        target="s",
+        construction="g := f/z",
+        new_shape=Shape("GoalG", ()),
+        wellformed_shape=Shape("BoundedOn", ()),
+    ).apply(p)
+    assert r_aux is not None and r_aux.obligations == ["wf-s", "transfer-s"]
+    assert p.stmts["wf-s"].stmt.shape.head == "BoundedOn"
+    assert p.stmts["transfer-s"].stmt.shape.head == "Implies"
+    assert len(p.stmts["transfer-s"].stmt.shape.args) == 2
+    assert p.transforms[-1].soundness_theorem == r_aux.soundness_reference
+
+    # Bypass uses the selected node and rejects a same-head shape mismatch.
+    ambiguous = Plan("bypass-source")
+    ambiguous.add_stmt(StmtNode("wrong", Stmt(shape=Shape("A", (Const("wrong"),)))))
+    ambiguous.add_stmt(StmtNode("right", Stmt(shape=Shape("A", (Const("right"),)))))
+    cast = Bypass(
+        "right", Shape("A", (Const("right"),)),
+        Shape("B", (Const("right"),)),
+    ).apply(ambiguous)
+    assert cast is not None and ambiguous.transforms[-1].source == "right"
+    mismatch = Bypass(
+        "wrong", Shape("A", (Const("right"),)),
+        Shape("B", (Const("right"),)),
+    ).apply(ambiguous)
+    assert mismatch is None
+
+    # Compress emits SPECULATIVE instance and obligation by default
+    r_cmp = Compress(schema_ref="S", premises=["s"], conclusion="s").apply(p)
+    assert r_cmp is not None
+    assert p.insts["compress-S"].layer is Layer.SPECULATIVE
+    assert p.stmts["obl-uniform-S"].layer is Layer.SPECULATIVE
+
+    # Contradiction, FixPoint, GeneralizeSpecialize, and missing target -> None
+    assert Contradiction(target="s").apply(p).obligations == ["witness-s"]
+    assert FixPoint(target="s").apply(p).obligations == ["testpoint-s"]
+    assert GeneralizeSpecialize(target="s", subst={"x": Const("c")}).apply(p).obligations == ["obl-specialize-s"]
+    assert Contradiction(target="missing").apply(p) is None
