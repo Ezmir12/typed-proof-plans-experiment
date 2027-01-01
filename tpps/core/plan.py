@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from typing import Any
 
 from .evidence import BOTTOM, Evidence
 from .stmt import Shape, Stmt
@@ -42,6 +43,17 @@ class Role:
     annotation: str = ""
 
 
+@dataclass(frozen=True)
+class TransformRecord:
+    id: str
+    kind: str
+    source: str
+    target: str
+    obligations: tuple[str, ...] = ()
+    provenance: Provenance = field(default_factory=Provenance)
+    soundness_theorem: str = ""
+
+
 @dataclass
 class MethodInstance:
     id: str
@@ -60,7 +72,9 @@ class Plan:
         self.id = plan_id
         self.stmts: dict[str, StmtNode] = {}
         self.insts: dict[str, MethodInstance] = {}
+        self.transforms: list[TransformRecord] = []
         self.roles: list[Role] = []
+        self.metadata: dict[str, Any] = {}
 
     # -- construction --
     def add_stmt(self, node: StmtNode) -> StmtNode:
@@ -83,6 +97,17 @@ class Plan:
     def graph_errors(self) -> list[str]:
         """Return deterministic structural errors without mutating the plan."""
         errors: list[str] = []
+        for transform in self.transforms:
+            for name, node_id in (("source", transform.source),
+                                  ("target", transform.target),
+                                  *[(f"obligation[{i}]", obligation)
+                                    for i, obligation
+                                    in enumerate(transform.obligations)]):
+                if node_id not in self.stmts:
+                    errors.append(
+                        f"transform {transform.id!r} {name} {node_id!r} "
+                        "does not reference a statement"
+                    )
         for inst_id in sorted(self.insts):
             inst = self.insts[inst_id]
             if inst.conclusion not in self.stmts:
@@ -117,6 +142,10 @@ class Plan:
                 if inst.conclusion == cur and inst.layer is Layer.COMMITTED:
                     stack.extend(inst.premises)
                     stack.extend(inst.obligations)
+            for tr in self.transforms:
+                if tr.target == cur:
+                    stack.append(tr.source)
+                    stack.extend(tr.obligations)
         return seen
 
     def committed_cycle(self) -> list[str] | None:
@@ -127,6 +156,17 @@ class Plan:
             if inst.layer is Layer.COMMITTED:
                 for p in inst.premises:
                     succ[p].append(inst.conclusion)
+        for transform in self.transforms:
+            nodes = (transform.source, transform.target, *transform.obligations)
+            if any(self.stmts[node_id].layer is not Layer.COMMITTED
+                   for node_id in nodes):
+                continue
+            # Context-growing transforms currently update one statement node
+            # in place, so source == target is an intentional self-reference,
+            # not a derivation edge. Their obligations remain real dependencies.
+            for dependency in (transform.source, *transform.obligations):
+                if dependency != transform.target:
+                    succ[dependency].append(transform.target)
         color: dict[str, int] = {}
         path: list[str] = []
 
@@ -203,8 +243,3 @@ class Plan:
                 annotation = " ".join(toks[5:]).strip("() ") if len(toks) > 5 else ""
                 plan.roles.append(Role(toks[3], toks[4], annotation))
         return plan
-
-
-def empty_evidence(node: StmtNode) -> StmtNode:
-    node.evidence = BOTTOM
-    return node
