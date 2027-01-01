@@ -6,14 +6,15 @@ registry at validation time.
 """
 from __future__ import annotations
 
-from enum import Enum, IntEnum
+import json
 from typing import Any
 
 from .evidence import Certified, Empirical, Evidence, Formal, Fresh, Reviewed
-from .plan import Layer, MethodInstance, Plan, Provenance, Role, StmtNode
+from .plan import (Layer, MethodInstance, Plan, Provenance, Role, StmtNode,
+                   TransformRecord)
 from .stmt import App, BVar, Binder, Const, CtxEntry, Shape, Stmt, Var
 
-SERIALIZATION_VERSION = 1
+SERIALIZATION_VERSION = 2
 
 
 class SerializationError(ValueError):
@@ -160,6 +161,8 @@ def _decode_stmt(value: object) -> Stmt:
 
 
 def _encode_value(value: object) -> object:
+    if isinstance(value, Shape):
+        return {"shape": _encode_shape(value)}
     if isinstance(value, (Var, BVar, Const, App, Binder)):
         return {"term": _encode_term(value)}
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -168,10 +171,19 @@ def _encode_value(value: object) -> object:
         return [_encode_value(item) for item in value]
     if isinstance(value, tuple):
         return {"tuple": [_encode_value(item) for item in value]}
+    if isinstance(value, (set, frozenset)):
+        kind = "frozenset" if isinstance(value, frozenset) else "set"
+        items = [_encode_value(item) for item in value]
+        items.sort(key=lambda item: json.dumps(
+            item, sort_keys=True, separators=(",", ":")))
+        return {kind: items}
     if isinstance(value, dict):
+        entries = [(_encode_value(key), _encode_value(item))
+                   for key, item in value.items()]
+        entries.sort(key=lambda pair: json.dumps(
+            pair[0], sort_keys=True, separators=(",", ":")))
         return {
-            "dict": [[_encode_value(key), _encode_value(item)]
-                     for key, item in value.items()]
+            "dict": [[key, item] for key, item in entries]
         }
     raise SerializationError(f"unsupported substitution value: {type(value).__name__}")
 
@@ -179,12 +191,22 @@ def _encode_value(value: object) -> object:
 def _decode_value(value: object) -> object:
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
+    if isinstance(value, list):
+        return [_decode_value(item) for item in value]
     data = _object(value, "value")
     keys = set(data)
+    if keys == {"shape"}:
+        return _decode_shape(data["shape"])
     if keys == {"term"}:
         return _decode_term(data["term"])
     if keys == {"tuple"}:
         return tuple(_decode_value(item) for item in _list(data, "tuple"))
+    if keys in ({"set"}, {"frozenset"}):
+        decoded = [_decode_value(item) for item in _list(data, next(iter(keys)))]
+        try:
+            return set(decoded) if "set" in keys else frozenset(decoded)
+        except TypeError as exc:
+            raise SerializationError("set metadata items must be hashable") from exc
     if keys == {"dict"}:
         result = {}
         for pair in _list(data, "dict"):
@@ -259,6 +281,34 @@ def _decode_instance(value: object) -> MethodInstance:
     )
 
 
+def _encode_transform(transform: TransformRecord) -> dict[str, Any]:
+    return {
+        "id": transform.id,
+        "kind": transform.kind,
+        "source": transform.source,
+        "target": transform.target,
+        "obligations": list(transform.obligations),
+        "provenance": _encode_provenance(transform.provenance),
+        "soundness_theorem": transform.soundness_theorem,
+    }
+
+
+def _decode_transform(value: object) -> TransformRecord:
+    data = _object(value, "transform")
+    soundness_theorem = data.get("soundness_theorem", "")
+    if not isinstance(soundness_theorem, str):
+        raise SerializationError("transform.soundness_theorem must be a string")
+    return TransformRecord(
+        _string(data, "id"),
+        _string(data, "kind"),
+        _string(data, "source"),
+        _string(data, "target"),
+        tuple(_strings(data, "obligations")),
+        _decode_provenance(data.get("provenance")),
+        soundness_theorem,
+    )
+
+
 def encode_plan(plan: Plan) -> dict[str, Any]:
     """Encode a plan deterministically without executable fields."""
     return {
@@ -267,12 +317,14 @@ def encode_plan(plan: Plan) -> dict[str, Any]:
         "id": plan.id,
         "stmts": [_encode_node(plan.stmts[key]) for key in sorted(plan.stmts)],
         "insts": [_encode_instance(plan.insts[key]) for key in sorted(plan.insts)],
+        "transforms": [_encode_transform(transform) for transform in plan.transforms],
         "roles": [
             {"object_ref": role.object_ref, "role_name": role.role_name,
              "annotation": role.annotation}
             for role in sorted(plan.roles, key=lambda item: (
                 item.object_ref, item.role_name, item.annotation))
         ],
+        "metadata": _encode_value(plan.metadata),
     }
 
 
@@ -299,6 +351,16 @@ def decode_plan(payload: dict) -> Plan:
             plan.add_inst(instance)
         except KeyError as exc:
             raise SerializationError(str(exc)) from exc
+    for value in _list(payload, "transforms"):
+        transform = _decode_transform(value)
+        if any(existing.id == transform.id for existing in plan.transforms):
+            raise SerializationError(f"duplicate transform id: {transform.id!r}")
+        for node_id in (transform.source, transform.target, *transform.obligations):
+            if node_id not in plan.stmts:
+                raise SerializationError(
+                    f"transform {transform.id!r} references unknown statement {node_id!r}"
+                )
+        plan.transforms.append(transform)
     for value in _list(payload, "roles"):
         data = _object(value, "role")
         plan.roles.append(Role(
@@ -306,6 +368,10 @@ def decode_plan(payload: dict) -> Plan:
             _string(data, "role_name"),
             _string(data, "annotation"),
         ))
+    metadata = _decode_value(payload.get("metadata", {"dict": []}))
+    if not isinstance(metadata, dict):
+        raise SerializationError("plan metadata must decode to a dictionary")
+    plan.metadata = metadata
     return plan
 
 
